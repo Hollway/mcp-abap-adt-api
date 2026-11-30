@@ -13,6 +13,7 @@ import { GraphExplorer, GraphNode, CallerEntry, WalkEntry, onlyThrough } from '.
 import { sourceUrlOf, methodBlock, blocksNaming, CodeBlock } from '../lib/sapGraph/source';
 import { tableAccess } from '../lib/sapGraph/tableAccess';
 import { formCalls } from '../lib/sapGraph/formCalls';
+import { transportsOf, NodeTransports } from '../lib/sapGraph/transports';
 
 const DEFAULT_MAX_RESULTS = 40;
 const DEFAULT_MAX_SOURCES = 5;
@@ -127,6 +128,10 @@ export class SapGraphHandlers extends BaseHandler {
               type: 'array',
               items: { type: 'string' },
               description: 'Database tables (customer or standard, e.g. ZPRICES, EKKO) to answer who writes them (INSERT, UPDATE, MODIFY, DELETE - with the statement and line), who reads them (SELECT, JOIN) and who only uses them as a type. The places come from the where-used index, then only those places are read and scanned; what was scanned is kept until the include changes, so asking again is free and goes on where the last call stopped.'
+            },
+            transports: {
+              type: 'boolean',
+              description: 'Also ask SAP which open requests and tasks hold the asked object and its first-level callers (E070, E071, E07T): request, task, owner, date, the SAP-NNNNN of the request text. A method counts its own entry (LIMU METH) and the class as a whole. Default false.'
             },
             maxScan: {
               type: 'number',
@@ -298,6 +303,7 @@ export class SapGraphHandlers extends BaseHandler {
     const maxResults = Math.max(1, Math.floor(Number(args?.maxResults) || DEFAULT_MAX_RESULTS));
     const maxSources = Math.max(0, Math.floor(Number(args?.maxSources ?? DEFAULT_MAX_SOURCES)));
     const withSource = args?.withSource !== false;
+    const wantTransports = args?.transports === true;
     const kinds = this.names(args?.kinds, 'kinds').map(kind => kind.trim());
     const options = {
       kinds: kinds.length > 0 ? kinds : undefined,
@@ -342,12 +348,17 @@ export class SapGraphHandlers extends BaseHandler {
     const results: Record<string, unknown>[] = [];
     const sourceJobs: { node: GraphNode | CallerEntry; target?: string; role: string }[] = [];
     const formSources: Record<string, unknown>[] = [];
+    const transportAsks: { result: Record<string, unknown>; nodes: GraphNode[] }[] = [];
     for (const node of resolved.matched.slice(0, 5)) {
       if (node.kind === 'form') {
-        results.push(await this.formResult(node, explorer, direction, depth, options, withSource ? maxSources : 0, formSources, cut));
+        const formResult = await this.formResult(node, explorer, direction, depth, options, withSource ? maxSources : 0, formSources, cut);
+        results.push(formResult);
+        if (wantTransports) transportAsks.push({ result: formResult, nodes: [node] });
         continue;
       }
       const result: Record<string, unknown> = { of: node.label };
+      const transportNodes: GraphNode[] = [node];
+      if (wantTransports) transportAsks.push({ result, nodes: transportNodes });
       const hierarchy = explorer.hierarchy(node);
       if (hierarchy) {
         const shown = dropEmpty({
@@ -364,6 +375,7 @@ export class SapGraphHandlers extends BaseHandler {
           const callers = explorer.callers(node, options);
           result.callerCount = callers.length;
           result.callers = cut(callers, `callers of ${node.label}`).map(compactCaller);
+          transportNodes.push(...callers.slice(0, maxResults));
           this.addEntryPoints(result, explorer, [node, ...callers], cut, false);
           const through = callers.filter(caller => onlyThrough(caller)).length;
           if (through > 0) {
@@ -378,6 +390,7 @@ export class SapGraphHandlers extends BaseHandler {
           if (walked.budgetReached) result.callersBudgetReached = WALK_BUDGET;
           result.callers = walked.shown;
           this.addEntryPoints(result, explorer, [node, ...walk.map(entry => entry.node)], cut, walked.budgetReached);
+          transportNodes.push(...walk.filter(entry => entry.depth === 1).slice(0, maxResults).map(entry => entry.node));
           if (walked.shown.some(entry => entry.through)) result.throughNote = THROUGH_NOTE;
         }
       }
@@ -398,6 +411,7 @@ export class SapGraphHandlers extends BaseHandler {
       results.push(result);
     }
     if (results.length > 0) answer.results = results;
+    if (transportAsks.length > 0) await this.addTransports(transportAsks);
 
     if (usesAll.length > 0) {
       const footprint = explorer.resolve(usesAll);
@@ -457,6 +471,37 @@ export class SapGraphHandlers extends BaseHandler {
     }
     answer.graph = { lastSyncAt: store.meta('lastSyncAt'), ...(refreshed ? { refreshed } : {}) };
     return answer;
+  }
+
+  /**
+   * The open requests and tasks that hold each answer's node and its first
+   * callers - one pass over E071 for all of them. A failure is reported in
+   * the answer rather than failing the question.
+   */
+  private async addTransports(asks: { result: Record<string, unknown>; nodes: GraphNode[] }[]): Promise<void> {
+    const all = new Map<string, GraphNode>();
+    for (const ask of asks) for (const node of ask.nodes) all.set(node.label, node);
+    let found: NodeTransports[];
+    try {
+      found = await transportsOf([...all.values()], async (sql, rowNumber) => {
+        const payload: any = await this.queries.runQueryCore({ sqlQuery: sql, rowNumber });
+        return Array.isArray(payload?.result?.values) ? payload.result.values : [];
+      }, this.file, graphPrefixes());
+    } catch (error: any) {
+      for (const ask of asks) ask.result.transportsError = `Could not read the transport requests: ${error?.message || error}`;
+      return;
+    }
+    const byName = new Map(found.map(entry => [entry.name, entry.open]));
+    for (const ask of asks) {
+      const open = ask.nodes.filter(node => byName.has(node.label)).map(node => ({ name: node.label, open: byName.get(node.label) }));
+      ask.result.transports = dropEmpty({
+        checked: ask.nodes.length,
+        open,
+        note: open.length > 0
+          ? 'Open: a modifiable request or task, or a released task of a request not released yet. Requests left open for years are listed too - mind the date. A method counts its own entry and the class as a whole, not other methods of the class.'
+          : 'None of these objects is in an open request or task.'
+      });
+    }
   }
 
   /**

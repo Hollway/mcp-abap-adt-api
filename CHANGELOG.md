@@ -71,6 +71,20 @@ through their class.
   them again (some 2,700 rows, a few seconds); the RFC flag comes with the
   function modules a load reads anyway, and a graph loaded before this version
   gets it whole with its next delta.
+- **Who holds the objects of an answer in an open transport** -
+  `sapGraphExplore … transports: true` (off by default). For the asked object
+  and its first-level callers the answer lists the open requests and tasks
+  that hold them: request, task, owner of each, date, the `SAP-NNNNN` of the
+  request text, and the entry as E071 writes it (`LIMU METH GET_BUKRS`,
+  `R3TR CLAS`, `LIMU FUNC`). Open means a modifiable request or task, or a
+  released task of a request not released yet. It is asked of SAP each time,
+  not kept in the graph: E070 joined to E07T for what is not released (some
+  2,700 requests and tasks on the development system, many left open for
+  years - the date shows it) and the 37 released tasks of open requests, kept
+  two minutes; then E071, which has an index on `OBJ_NAME`, in `IN` lists of
+  at most 255 characters. A method counts its own `LIMU METH` (the class padded
+  to 30 characters, then the method) and the class as a whole, not the other
+  methods of the class; a class asked as a whole counts all of them.
 
 ## [1.19.0] — who calls a FORM of a report
 

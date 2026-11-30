@@ -4,6 +4,7 @@ import * as path from 'path';
 import { SapGraphHandlers } from '../handlers/SapGraphHandlers';
 import { closeGraphs, graphFileFor, graphStore } from '../lib/sapGraph';
 import { sourceCache } from '../lib/sourceCache';
+import { clearTransportCache } from '../lib/sapGraph/transports';
 import { fakeSql } from './helpers/fakeSql';
 import { graphTables, graphSources } from './helpers/graphFixture';
 
@@ -142,6 +143,35 @@ describe('sapGraphSync and sapGraphExplore', () => {
     // Nothing to name, nothing said.
     const none: any = await handlers.exploreCore({ names: ['ZCL_A=>HELPER'], withSource: false });
     expect(none.results[0].entryPoints).toBeUndefined();
+  });
+
+  it('asks SAP for the open requests of the object and its first callers only when told to', async () => {
+    clearTransportCache();
+    const { adt, sql } = client();
+    const plain = adt.statelessClone.runQuery;
+    adt.statelessClone.runQuery = async (query: string, rowNumber: number) => {
+      if (/FROM e070 AS r LEFT OUTER JOIN e07t/.test(query)) {
+        return { columns: [], values: [{ TRKORR: 'DEVK900001', TRFUNCTION: 'K', TRSTATUS: 'D', AS4USER: 'DEV1', AS4DATE: '20261120', STRKORR: '', AS4TEXT: 'SAP-10001 Цены' }] };
+      }
+      if (/FROM e070 AS t INNER JOIN/.test(query)) return { columns: [], values: [] };
+      if (/FROM e071/.test(query)) {
+        const rows = [{ TRKORR: 'DEVK900001', PGMID: 'LIMU', OBJECT: 'REPS', OBJ_NAME: 'ZR_REP_F01' }];
+        return { columns: [], values: rows.filter(row => query.includes(`'${row.OBJ_NAME}'`)) };
+      }
+      return plain(query, rowNumber);
+    };
+    const handlers = new SapGraphHandlers(adt);
+    await handlers.syncCore({ wait: 30 });
+
+    const without: any = await handlers.exploreCore({ names: ['ZCL_A=>GET_BUKRS'], withSource: false });
+    expect(without.results[0].transports).toBeUndefined();
+    expect(sql.statements.some(statement => /e071|e070/.test(statement))).toBe(false);
+
+    const answer: any = await handlers.exploreCore({ names: ['ZCL_A=>GET_BUKRS'], withSource: false, transports: true });
+    expect(answer.results[0].transports).toMatchObject({
+      checked: 4,
+      open: [{ name: 'ZR_REP_F01', open: [{ request: 'DEVK900001', owner: 'DEV1', ticket: 'SAP-10001', entry: 'LIMU REPS', status: 'modifiable' }] }]
+    });
   });
 
   it('brings an old graph up to date before answering', async () => {
