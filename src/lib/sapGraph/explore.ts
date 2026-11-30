@@ -10,6 +10,7 @@
 import { ftsQuery, isCustomerName, searchTerms } from './names';
 import { INHERITS, IMPLEMENTS, INCLUDES } from './store';
 import type { GraphStore, EdgeRow } from './store';
+import type { EntryPointRow } from './entryPoints';
 
 export type NodeKind =
   | 'class' | 'interface' | 'method' | 'component' | 'function' | 'functionGroup' | 'program' | 'include'
@@ -229,6 +230,46 @@ export class GraphExplorer {
 
   private superclassOf(cls: string): string | undefined {
     return this.store.relationsOf(cls).find(row => row.reltype === INHERITS)?.ref;
+  }
+
+  /**
+   * The transactions and remote-enabled function modules among the nodes - the
+   * places a walk over callers ends at, where code is started from. A
+   * transaction counts when it runs the program of a node (for an include,
+   * the programs it is part of; for a function module or a form of a function
+   * group, the group's main program SAPL...) or the class method a node is.
+   * The first node that reached each is named.
+   */
+  entryPoints(nodes: GraphNode[]): EntryPoints {
+    const transactions = new Map<string, EntryPointHit>();
+    const rfc = new Map<string, EntryPointHit>();
+    const add = (map: Map<string, EntryPointHit>, row: EntryPointRow, node: GraphNode) => {
+      if (map.has(row.name)) return;
+      const runs = row.targetMember ? `${row.targetObj}=>${row.targetMember}` : row.targetObj;
+      map.set(row.name, { name: row.name, runs, reachedAt: node.label });
+    };
+    const programsSeen = new Set<string>();
+    for (const node of nodes) {
+      if (node.kind === 'function' && node.functionName && this.store.isRfc(node.functionName)) {
+        add(rfc, { kind: 'rfc', name: node.functionName, targetType: 'FUGR', targetObj: node.object, targetMember: node.functionName }, node);
+      }
+      if (node.objectType === 'CLAS') {
+        for (const row of this.store.entryPointsTo('CLAS', node.object)) {
+          if (!row.targetMember || !node.member || row.targetMember === node.member) add(transactions, row, node);
+        }
+        continue;
+      }
+      const programs = node.objectType === 'FUGR' ? [`SAPL${node.object}`]
+        : node.objectType === 'PROG' ? [node.object, ...this.store.mastersOf(node.object)] : [];
+      for (const program of programs) {
+        // A program reached through many of its includes is looked up once; the first include names it.
+        if (programsSeen.has(program)) continue;
+        programsSeen.add(program);
+        for (const row of this.store.entryPointsTo('PROG', program)) add(transactions, row, node);
+      }
+    }
+    const sort = (map: Map<string, EntryPointHit>) => [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return { transactions: sort(transactions), rfc: sort(rfc) };
   }
 
   /** Where a class or interface stands: what it inherits and implements, who inherits or implements it. */
@@ -497,6 +538,21 @@ export interface CallerEntry extends GraphNode {
   through: string[];
   /** For a program include: the programs it is part of. */
   programs?: string[];
+}
+
+/** A transaction or RFC module a walk ended at. */
+export interface EntryPointHit {
+  /** Transaction code or function module. */
+  name: string;
+  /** What the transaction runs: a program or CLASS=>METHOD; for RFC, the module. */
+  runs: string;
+  /** The node of the walk through which it was found. */
+  reachedAt: string;
+}
+
+export interface EntryPoints {
+  transactions: EntryPointHit[];
+  rfc: EntryPointHit[];
 }
 
 /** Direct relations of a class or interface (SEOMETAREL). */

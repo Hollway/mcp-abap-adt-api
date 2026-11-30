@@ -52,6 +52,25 @@ through their class.
   (`hierarchyLoaded` in the result). A class or interface asked as a whole
   answers with its `hierarchy`: superclass, interfaces, subclasses,
   implementations.
+- **Where the callers end: transactions and RFC.** Asked who calls something,
+  the answer now names `entryPoints` - the transactions that start any of the
+  code it reached, and the function modules among it that can be called
+  remotely, each with the node it was found through. With `depth` that is as
+  far up as the walk went, and the answer says so. A transaction counts by its
+  program (an include counts for the programs it is part of, a function module
+  for its group's `SAPL…`) or by its class method. Transactions come from TSTC
+  and TSTCP: the parameter of a parameter, variant or object-oriented
+  transaction is read for what it runs - `\PROGRAM=…\CLASS=…\METHOD=…`,
+  `/*OS_APPLICATION CLASS=…;METHOD=…`, `/*START_REPORT …REPORT=…` (not a query),
+  or another transaction (`/*ZT …`, `/NZT`, `@@ZT variant`), followed to its
+  program. Maintenance dialogs (`/*SM30 VIEWNAME=…`) and anything else ending
+  in standard code are left out. On the development system: 2,169 Z and 274 Y
+  transactions, 281 with a parameter; no standard transaction runs a customer
+  program. RFC is TFDIR `FMODE = 'R'` - 1,619 customer modules.
+  Transactions leave no stamp a delta could find them by, so every load reads
+  them again (some 2,700 rows, a few seconds); the RFC flag comes with the
+  function modules a load reads anyway, and a graph loaded before this version
+  gets it whole with its next delta.
 
 ## [1.19.0] — who calls a FORM of a report
 

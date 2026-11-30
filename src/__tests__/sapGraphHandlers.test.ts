@@ -125,6 +125,25 @@ describe('sapGraphSync and sapGraphExplore', () => {
     expect(cls.results[1].hierarchy).toEqual({ subclasses: ['ZCL_B'] });
   });
 
+  it('names the transactions and RFC modules the callers end at', async () => {
+    const handlers = new SapGraphHandlers(client().adt);
+    await handlers.syncCore({ wait: 30 });
+    const deep: any = await handlers.exploreCore({ names: ['ZCL_A=>GET_BUKRS'], depth: 3, withSource: false });
+    expect(deep.results[0].entryPoints).toMatchObject({
+      transactionCount: 4,
+      rfcCount: 1,
+      rfc: [{ name: 'Z_FM_READ', runs: 'ZFG=>Z_FM_READ', reachedAt: 'Z_FM_READ' }]
+    });
+    expect(deep.results[0].entryPoints.transactions.map((hit: any) => hit.name)).toEqual(['ZEXEC', 'ZFGT', 'ZREP', 'ZREP_P']);
+    expect(deep.results[0].entryPoints.note).toMatch(/levels walked/);
+    // One level: the direct callers only - ZR_REP_F01 is part of ZR_REP, ZCL_B=>EXECUTE started by ZEXEC.
+    const one: any = await handlers.exploreCore({ names: ['ZCL_A=>GET_BUKRS'], withSource: false });
+    expect(one.results[0].entryPoints.transactions.map((hit: any) => hit.name)).toEqual(['ZEXEC', 'ZREP', 'ZREP_P']);
+    // Nothing to name, nothing said.
+    const none: any = await handlers.exploreCore({ names: ['ZCL_A=>HELPER'], withSource: false });
+    expect(none.results[0].entryPoints).toBeUndefined();
+  });
+
   it('brings an old graph up to date before answering', async () => {
     const tables = graphTables();
     const { adt, sql } = client(tables);

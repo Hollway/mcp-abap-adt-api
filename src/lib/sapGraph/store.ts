@@ -15,6 +15,7 @@
  */
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { normalizeText } from './names';
+import type { EntryPointRow } from './entryPoints';
 
 type SqliteModule = typeof import('node:sqlite');
 
@@ -66,12 +67,16 @@ CREATE INDEX IF NOT EXISTS table_sites_include ON table_sites(include);
 CREATE TABLE IF NOT EXISTS redefinitions(class TEXT NOT NULL, member TEXT NOT NULL, ancestor TEXT NOT NULL, PRIMARY KEY(class, member));
 CREATE TABLE IF NOT EXISTS relations(class TEXT NOT NULL, ref TEXT NOT NULL, reltype TEXT NOT NULL, PRIMARY KEY(class, ref, reltype));
 CREATE INDEX IF NOT EXISTS relations_ref ON relations(ref, reltype);
+CREATE TABLE IF NOT EXISTS entry_points(
+  kind TEXT NOT NULL, name TEXT NOT NULL, target_type TEXT NOT NULL, target_obj TEXT NOT NULL, target_member TEXT,
+  PRIMARY KEY(kind, name));
+CREATE INDEX IF NOT EXISTS entry_points_target ON entry_points(target_type, target_obj);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
   object UNINDEXED, object_type UNINDEXED, member UNINDEXED, words,
   tokenize = 'unicode61 remove_diacritics 2');
 `;
 
-const TABLES = ['edges', 'includes', 'program_includes', 'objects', 'members', 'texts', 'search', 'redefinitions', 'relations'];
+const TABLES = ['edges', 'includes', 'program_includes', 'objects', 'members', 'texts', 'search', 'redefinitions', 'relations', 'entry_points'];
 /** The class hierarchy, apart from the rest: a delta reads all of it once when an older file has none. */
 export const HIERARCHY_TABLES = ['redefinitions', 'relations'];
 
@@ -230,7 +235,7 @@ export class GraphStore {
   /** Rows per table - what a load produced, and whether there is a graph at all. */
   counts(): Record<string, number> {
     const counts: Record<string, number> = {};
-    for (const table of ['edges', 'includes', 'objects', 'members', 'texts', 'redefinitions', 'relations']) {
+    for (const table of ['edges', 'includes', 'objects', 'members', 'texts', 'redefinitions', 'relations', 'entry_points']) {
       counts[table] = Number((this.statement(`SELECT COUNT(*) AS n FROM ${table}`).get() as any).n);
     }
     return counts;
@@ -278,6 +283,17 @@ export class GraphStore {
   /** The classes that inherit from a class or implement an interface (reltype), directly. */
   relatedTo(ref: string, reltype: string): string[] {
     return (this.statement('SELECT class FROM relations WHERE ref = ? AND reltype = ? ORDER BY class').all(ref, reltype) as any[]).map(row => row.class);
+  }
+
+  /** The transactions (or RFC entries) that run a program, a class or a function group. */
+  entryPointsTo(targetType: string, targetObj: string): EntryPointRow[] {
+    return (this.statement('SELECT * FROM entry_points WHERE target_type = ? AND target_obj = ? ORDER BY kind, name').all(targetType, targetObj) as any[])
+      .map(row => ({ kind: row.kind, name: row.name, targetType: row.target_type, targetObj: row.target_obj, targetMember: row.target_member ?? null }));
+  }
+
+  /** Whether a function module can be called remotely. */
+  isRfc(functionName: string): boolean {
+    return !!this.statement("SELECT 1 FROM entry_points WHERE kind = 'rfc' AND name = ?").get(functionName);
   }
 
   membersOf(object: string): MemberRow[] {
@@ -479,6 +495,7 @@ export class GraphWriter {
     this.statement('DELETE FROM includes WHERE object_type = ? AND object = ?').run(objectType, object);
     this.statement('DELETE FROM members WHERE object_type = ? AND object = ?').run(objectType, object);
     if (objectType === 'PROG') this.statement('DELETE FROM program_includes WHERE master = ?').run(object);
+    if (objectType === 'FUGR') this.statement("DELETE FROM entry_points WHERE kind = 'rfc' AND target_obj = ?").run(object);
     if (objectType === 'CLAS' || objectType === 'INTF') {
       this.statement('DELETE FROM redefinitions WHERE class = ?').run(object);
       this.statement('DELETE FROM relations WHERE class = ?').run(object);
@@ -500,6 +517,18 @@ export class GraphWriter {
     for (const row of rows) {
       insert.run(row.srcObj, row.srcType, row.srcMember, row.srcPart, row.include, row.kind, row.dstObj, row.dstMember, row.origin);
     }
+  }
+
+  /** The entry points of one kind, before all of them are written again. */
+  clearEntryPoints(kind: string): void {
+    this.statement('DELETE FROM entry_points WHERE kind = ?').run(kind);
+  }
+
+  insertEntryPoints(rows: EntryPointRow[]): void {
+    const insert = this.statement(
+      'INSERT OR REPLACE INTO entry_points(kind, name, target_type, target_obj, target_member) VALUES (?, ?, ?, ?, ?)'
+    );
+    for (const row of rows) insert.run(row.kind, row.name, row.targetType, row.targetObj, row.targetMember);
   }
 
   clearHierarchy(): void {

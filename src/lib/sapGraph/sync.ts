@@ -19,6 +19,7 @@ import {
   ownerOfInclude, sourcePartOf, parseGtName, kindOfGt, kindOfCross, crossTarget,
   isCustomerName, sqlLiteral, IncludeOwner, OwnerType
 } from './names';
+import { transactionEntryPoints, rfcEntryPoint, EntryPointRow } from './entryPoints';
 import type { GraphStore, GraphWriter, EdgeRow, IncludeRow, ObjectRow, MemberRow, TextRow, RedefinitionRow, RelationRow } from './store';
 
 /** Where the rows come from: a SELECT and the number of rows to return. */
@@ -348,6 +349,7 @@ const objectRow = (row: Record<string, unknown>): ObjectRow => ({
 const COMPONENT = 'component';
 
 interface Collected {
+  entryPoints: EntryPointRow[];
   redefinitions: RedefinitionRow[];
   relations: RelationRow[];
   objects: ObjectRow[];
@@ -358,7 +360,7 @@ interface Collected {
   programIncludes: { master: string; include: string }[];
 }
 
-const emptyCollected = (): Collected => ({ redefinitions: [], relations: [], objects: [], members: [], includes: [], edges: [], texts: [], programIncludes: [] });
+const emptyCollected = (): Collected => ({ entryPoints: [], redefinitions: [], relations: [], objects: [], members: [], includes: [], edges: [], texts: [], programIncludes: [] });
 
 /**
  * The class hierarchy, for the callers the index files under another class:
@@ -399,7 +401,10 @@ function addMethodRows(load: Load, rows: Record<string, unknown>[], objectTypes:
   }
 }
 
-function addFunctionRows(load: Load, rows: Record<string, unknown>[], members: MemberRow[], groupOf: Map<string, string>): void {
+const FUNCTIONS = 'SELECT funcname, pname, include, fmode FROM tfdir';
+
+/** Function modules into the resolver and as member rows; the remote-enabled ones as entry points too. */
+function addFunctionRows(load: Load, rows: Record<string, unknown>[], members: MemberRow[], groupOf: Map<string, string>, rfc: EntryPointRow[]): void {
   for (const row of rows) {
     const name = field(row, 'FUNCNAME').toUpperCase();
     const program = field(row, 'PNAME').toUpperCase();
@@ -409,7 +414,29 @@ function addFunctionRows(load: Load, rows: Record<string, unknown>[], members: M
     load.resolver.addFunction(group, include.padStart(2, '0'), name);
     groupOf.set(name, group);
     members.push({ object: group, objectType: 'FUGR', member: name, kind: 'function' });
+    const remote = rfcEntryPoint(name, group, field(row, 'FMODE'));
+    if (remote) rfc.push(remote);
   }
+}
+
+/**
+ * The customer transactions, whole, with what each runs. They leave no stamp
+ * a delta could find them by, and are a few thousand rows - so every load
+ * reads all of them again.
+ */
+async function readTransactions(load: Load, prefixes: string[]): Promise<EntryPointRow[]> {
+  const tstc: { tcode: string; program: string }[] = [];
+  const tstcp: { tcode: string; param: string }[] = [];
+  for (const prefix of prefixes) {
+    const where = `tcode LIKE ${sqlLiteral(`${prefix}%`)}`;
+    for await (const page of load.pages('SELECT tcode, pgmna FROM tstc', where, 'tcode')) {
+      tstc.push(...page.map(row => ({ tcode: field(row, 'TCODE').toUpperCase(), program: field(row, 'PGMNA') })));
+    }
+    for await (const page of load.pages('SELECT tcode, param FROM tstcp', where, 'tcode')) {
+      tstcp.push(...page.map(row => ({ tcode: field(row, 'TCODE').toUpperCase(), param: field(row, 'PARAM') })));
+    }
+  }
+  return transactionEntryPoints(tstc, tstcp);
 }
 
 function textRows(
@@ -461,6 +488,7 @@ const newestOf = (rows: IncludeRow[], start?: string): string | undefined =>
   rows.reduce<string | undefined>((newest, row) => (row.stamp && (!newest || row.stamp > newest) ? row.stamp : newest), start);
 
 async function writeCollected(writer: GraphWriter, collected: Collected): Promise<void> {
+  await sliced(collected.entryPoints, slice => writer.insertEntryPoints(slice));
   await sliced(collected.redefinitions, slice => writer.insertRedefinitions(slice));
   await sliced(collected.relations, slice => writer.insertRelations(slice));
   await sliced(collected.objects, slice => writer.insertObjects(slice));
@@ -524,10 +552,12 @@ export async function fullSync(store: GraphStore, source: RowSource, options: Sy
 
     load.enter('functions');
     for (const prefix of prefixes) {
-      for await (const page of load.pages('SELECT funcname, pname, include FROM tfdir', `pname LIKE ${sqlLiteral(`SAPL${prefix}%`)}`, 'funcname')) {
+      for await (const page of load.pages(FUNCTIONS, `pname LIKE ${sqlLiteral(`SAPL${prefix}%`)}`, 'funcname')) {
         const members: MemberRow[] = [];
-        addFunctionRows(load, page, members, groupOf);
+        const rfc: EntryPointRow[] = [];
+        addFunctionRows(load, page, members, groupOf, rfc);
         await sliced(members, slice => writer.insertMembers(slice));
+        await sliced(rfc, slice => writer.insertEntryPoints(slice));
       }
     }
 
@@ -611,10 +641,14 @@ export async function fullSync(store: GraphStore, source: RowSource, options: Sy
       await sliced(page.relations, slice => writer.insertRelations(slice));
     }
 
+    load.enter('entry points');
+    await sliced(await readTransactions(load, prefixes), slice => writer.insertEntryPoints(slice));
+
     load.enter('search index');
     writer.rebuildSearch();
     const now = stampNow(options.now?.() || new Date());
     writer.setMeta('hierarchyAt', now);
+    writer.setMeta('entryPointsAt', now);
     writer.setMeta('fullSyncAt', now);
     writer.setMeta('lastSyncAt', now);
     if (newest) writer.setMeta('newestChange', newest);
@@ -681,6 +715,20 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
       collected.relations.push(...page.relations);
     }
   }
+  // The same for the remote-enabled function modules: once, for an older file.
+  const hasEntryPoints = !!store.meta('entryPointsAt');
+  load.enter('entry points');
+  if (!hasEntryPoints) {
+    for (const prefix of prefixes) {
+      for await (const page of load.pages(FUNCTIONS, `pname LIKE ${sqlLiteral(`SAPL${prefix}%`)} AND fmode = 'R'`, 'funcname')) {
+        for (const row of page) {
+          const remote = rfcEntryPoint(field(row, 'FUNCNAME').toUpperCase(), field(row, 'PNAME').toUpperCase().slice(4), field(row, 'FMODE'));
+          if (remote) collected.entryPoints.push(remote);
+        }
+      }
+    }
+  }
+  const transactions = await readTransactions(load, prefixes);
   const objectTypes = new Map<string, string>();
   const groupOf = new Map<string, string>();
 
@@ -710,7 +758,7 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
     }
     load.enter('functions');
     if (groups.length > 0) {
-      addFunctionRows(load, await load.all(batchedSql('SELECT funcname, pname, include FROM tfdir WHERE ', nameTerms('pname', groups.map(group => `SAPL${group}`)))), collected.members, groupOf);
+      addFunctionRows(load, await load.all(batchedSql(`${FUNCTIONS} WHERE `, nameTerms('pname', groups.map(group => `SAPL${group}`)))), collected.members, groupOf, collected.entryPoints);
     }
 
     load.enter('includes');
@@ -764,7 +812,10 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
   try {
     writer.begin();
     if (!hasHierarchy) writer.clearHierarchy();
+    if (!hasEntryPoints) writer.clearEntryPoints('rfc');
+    writer.clearEntryPoints('transaction');
     for (const owner of owners) writer.deleteOwner(owner.objectType, owner.object);
+    await sliced(transactions, slice => writer.insertEntryPoints(slice));
     writer.deleteObjectRows(owners.map(owner => owner.object));
     await writeCollected(writer, collected);
     if (owners.length > 0) writer.rebuildSearch(owners.map(owner => owner.object));
@@ -772,6 +823,7 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
     const now = stampNow(options.now?.() || new Date());
     writer.setMeta('lastSyncAt', now);
     if (!hasHierarchy) writer.setMeta('hierarchyAt', now);
+    if (!hasEntryPoints) writer.setMeta('entryPointsAt', now);
     if (newest) writer.setMeta('newestChange', newest);
     writer.commit();
     load.enter('done');

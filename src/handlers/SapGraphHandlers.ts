@@ -49,7 +49,7 @@ export class SapGraphHandlers extends BaseHandler {
     return [
       {
         name: 'sapGraphSync',
-        description: 'Load or refresh the local graph of the customer code (Z*/Y*) of this system, built from the where-used index SAP keeps itself (WBCROSSGT, CROSS) plus TADIR, TMDIR, TFDIR, D010INC, the class hierarchy (SEOREDEF, SEOMETAREL) and the short texts - the graph sapGraphExplore answers from. mode full reads everything (some 0.9 million references on a large ERP system, a few minutes); delta reloads only the objects with an include changed since the last load (REPOSRC), whole; status only reports. The load runs in the background and the answer comes back after wait seconds with its progress - call again with mode status to see it finish. One load at a time per system, across every chat: a second one is told who is loading. Reads SAP only; writes a file under SAP_GRAPH_DIR (default ~/.abap-graph). Objects deleted in SAP leave the graph only with the next full load.',
+        description: 'Load or refresh the local graph of the customer code (Z*/Y*) of this system, built from the where-used index SAP keeps itself (WBCROSSGT, CROSS) plus TADIR, TMDIR, TFDIR, D010INC, the class hierarchy (SEOREDEF, SEOMETAREL), the transactions (TSTC, TSTCP) and remote-enabled function modules (TFDIR) and the short texts - the graph sapGraphExplore answers from. mode full reads everything (some 0.9 million references on a large ERP system, a few minutes); delta reloads only the objects with an include changed since the last load (REPOSRC), whole; status only reports. The load runs in the background and the answer comes back after wait seconds with its progress - call again with mode status to see it finish. One load at a time per system, across every chat: a second one is told who is loading. Reads SAP only; writes a file under SAP_GRAPH_DIR (default ~/.abap-graph). Objects deleted in SAP leave the graph only with the next full load.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -67,7 +67,7 @@ export class SapGraphHandlers extends BaseHandler {
       },
       {
         name: 'sapGraphExplore',
-        description: 'Ask the local SAP code graph (load it with sapGraphSync first) - the cheap first step of understanding code: who calls a method, function module, class, report or uses a table type; what it calls in turn, several levels deep; which objects and methods are described in given words (searching names and short texts, Russian or English - how to find logic that already exists before writing it again); and which code uses several things at once (usesAll - existing code built on the same pieces). Answers with the graph and the code of only the places it points at: the asked method or function module itself and the blocks of the first callers that make the reference, not whole sources. Grouped per calling method / function module / program include. The index files a call by the type of the reference, so the callers of a method include those that call it as an interface method (ZIF_X=>M for ZCL_Y=>ZIF_X~M), on a superclass it redefines, or on a subclass that inherits it - each such caller marked through. A class or interface asked as a whole comes with its superclass, interfaces, subclasses and implementations. Built from the where-used index of SAP, so it sees active code only, not dynamic calls (CALL METHOD (name), CALL FUNCTION lv_fm), and tells who calls a report\'s own FORM only by reading the report\'s includes (asked as REPORT=>FORM: the index keeps PERFORM ... IN PROGRAM only). It tells what a place does with a database table only when asked with tableAccess (who writes, who reads it). A graph older than SAP_GRAPH_MAX_AGE_MIN minutes (default 60) is brought up to date first.',
+        description: 'Ask the local SAP code graph (load it with sapGraphSync first) - the cheap first step of understanding code: who calls a method, function module, class, report or uses a table type; what it calls in turn, several levels deep; which objects and methods are described in given words (searching names and short texts, Russian or English - how to find logic that already exists before writing it again); and which code uses several things at once (usesAll - existing code built on the same pieces). Answers with the graph and the code of only the places it points at: the asked method or function module itself and the blocks of the first callers that make the reference, not whole sources. Grouped per calling method / function module / program include. The index files a call by the type of the reference, so the callers of a method include those that call it as an interface method (ZIF_X=>M for ZCL_Y=>ZIF_X~M), on a superclass it redefines, or on a subclass that inherits it - each such caller marked through. A class or interface asked as a whole comes with its superclass, interfaces, subclasses and implementations. Callers end with entryPoints: the transactions that start the code reached (by program, function group or class method) and the RFC-enabled function modules among it - with depth, as far up as the walk went. Built from the where-used index of SAP, so it sees active code only, not dynamic calls (CALL METHOD (name), CALL FUNCTION lv_fm), and tells who calls a report\'s own FORM only by reading the report\'s includes (asked as REPORT=>FORM: the index keeps PERFORM ... IN PROGRAM only). It tells what a place does with a database table only when asked with tableAccess (who writes, who reads it). A graph older than SAP_GRAPH_MAX_AGE_MIN minutes (default 60) is brought up to date first.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -364,6 +364,7 @@ export class SapGraphHandlers extends BaseHandler {
           const callers = explorer.callers(node, options);
           result.callerCount = callers.length;
           result.callers = cut(callers, `callers of ${node.label}`).map(compactCaller);
+          this.addEntryPoints(result, explorer, [node, ...callers], cut, false);
           const through = callers.filter(caller => onlyThrough(caller)).length;
           if (through > 0) {
             result.callersOnlyThrough = through;
@@ -371,10 +372,12 @@ export class SapGraphHandlers extends BaseHandler {
           }
           for (const caller of callers.slice(0, maxSources)) sourceJobs.push({ node: caller, target: targetName(node), role: `caller of ${node.label}` });
         } else {
-          const walked = levels(explorer.walk(node, 'callers', depth, WALK_BUDGET, options), maxResults);
+          const walk = explorer.walk(node, 'callers', depth, WALK_BUDGET, options);
+          const walked = levels(walk, maxResults);
           result.callersByDepth = walked.byDepth;
           if (walked.budgetReached) result.callersBudgetReached = WALK_BUDGET;
           result.callers = walked.shown;
+          this.addEntryPoints(result, explorer, [node, ...walk.map(entry => entry.node)], cut, walked.budgetReached);
           if (walked.shown.some(entry => entry.through)) result.throughNote = THROUGH_NOTE;
         }
       }
@@ -454,6 +457,32 @@ export class SapGraphHandlers extends BaseHandler {
     }
     answer.graph = { lastSyncAt: store.meta('lastSyncAt'), ...(refreshed ? { refreshed } : {}) };
     return answer;
+  }
+
+  /**
+   * The transactions and RFC modules the callers end at, when there are any.
+   * Only the nodes the walk reached count, so a shallow or cut walk is said
+   * to be one.
+   */
+  private addEntryPoints(
+    result: Record<string, unknown>,
+    explorer: GraphExplorer,
+    nodes: GraphNode[],
+    cut: <T>(list: T[], key: string) => T[],
+    budgetReached: boolean
+  ): void {
+    const found = explorer.entryPoints(nodes);
+    if (found.transactions.length === 0 && found.rfc.length === 0) return;
+    const label = String(result.of);
+    result.entryPoints = dropEmpty({
+      transactionCount: found.transactions.length,
+      transactions: cut(found.transactions, `transactions reaching ${label}`),
+      rfcCount: found.rfc.length || undefined,
+      rfc: cut(found.rfc, `RFC modules reaching ${label}`),
+      note: budgetReached
+        ? `The walk stopped at ${WALK_BUDGET} nodes; entry points further up are not counted.`
+        : 'Only the levels walked are counted - a larger depth may reach more. Calls by name at run time (SUBMIT (lv), CALL FUNCTION lv, BAdI, jobs) are not seen.'
+    });
   }
 
   /**

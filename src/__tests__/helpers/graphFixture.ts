@@ -31,7 +31,22 @@ export function graphTables(): Tables {
       { CLASSNAME: 'ZCL_B', METHODINDX: '2', METHODNAME: 'ZIF_C~DO' }
     ],
     tfdir: [
-      { FUNCNAME: 'Z_FM_READ', PNAME: 'SAPLZFG', INCLUDE: '01' }
+      { FUNCNAME: 'Z_FM_READ', PNAME: 'SAPLZFG', INCLUDE: '01', FMODE: 'R' }
+    ],
+    // A report transaction, a parameter transaction on it, a dialog of the
+    // function group, a class method, and a maintenance dialog - which runs
+    // standard code and is no entry point to ours.
+    tstc: [
+      { TCODE: 'ZREP', PGMNA: 'ZR_REP' },
+      { TCODE: 'ZREP_P', PGMNA: '' },
+      { TCODE: 'ZFGT', PGMNA: 'SAPLZFG' },
+      { TCODE: 'ZEXEC', PGMNA: '' },
+      { TCODE: 'ZTAB_SM30', PGMNA: '' }
+    ],
+    tstcp: [
+      { TCODE: 'ZREP_P', PARAM: '/*ZREP P_WERKS=1000;' },
+      { TCODE: 'ZEXEC', PARAM: '\\CLASS=ZCL_B\\METHOD=EXECUTE' },
+      { TCODE: 'ZTAB_SM30', PARAM: '/*SM30 VIEWNAME=ZTAB;UPDATE=X;' }
     ],
     reposrc: [
       { PROGNAME: classInclude('ZCL_A', 'CM001'), R3STATE: 'A', SUBC: 'I', ...stamp },

@@ -9,6 +9,7 @@ import { fullSync, deltaSync, batchedSql, ownerStatements, changeStamp } from '.
 import { GraphExplorer, onlyThrough } from '../lib/sapGraph/explore';
 import { methodBlock, blocksNaming, sourceUrlOf, linesNaming, performLines, formLines } from '../lib/sapGraph/source';
 import { includesOfReport } from '../lib/sapGraph/formCalls';
+import { transactionTarget, transactionEntryPoints } from '../lib/sapGraph/entryPoints';
 import { graphFileFor, foreignLoad, startLoad, waitFor, closeGraphs, graphStore } from '../lib/sapGraph';
 import { fakeSql } from './helpers/fakeSql';
 import { extractCallsAcross, groupCalls } from '../lib/abapCalls';
@@ -541,5 +542,66 @@ describe('the subroutines of a report', () => {
     ];
     expect(performLines(lines, 'READ_DATA', 'ZR_REP')).toEqual([0, 2, 3, 5]);
     expect(formLines(lines, 'read_data')).toEqual({ from: 7, to: 8 });
+  });
+});
+
+describe('where code is started from', () => {
+  it('reads what a transaction runs, however its parameter writes it', () => {
+    expect(transactionTarget('ZR_REP', '')).toEqual({ type: 'PROG', object: 'ZR_REP' });
+    expect(transactionTarget('ZR_REP', 'CUS&DEFAULT')).toEqual({ type: 'PROG', object: 'ZR_REP' });
+    expect(transactionTarget('', '\\PROGRAM=ZLR_X\\CLASS=LCL_MAIN\\METHOD=START')).toEqual({ type: 'PROG', object: 'ZLR_X' });
+    expect(transactionTarget('', '\\CLASS=ZCL_X\\METHOD=RUN')).toEqual({ type: 'CLAS', object: 'ZCL_X', member: 'RUN' });
+    expect(transactionTarget('', '/*OS_APPLICATION CLASS=ZCL_X;METHOD=RUN;UPDATE_MODE=U;')).toEqual({ type: 'CLAS', object: 'ZCL_X', member: 'RUN' });
+    expect(transactionTarget('', '/*START_REPORT D_SREPOVARI-REPORTTYPE=;D_SREPOVARI-REPORT=ZR_SAMPLE;')).toEqual({ type: 'PROG', object: 'ZR_SAMPLE' });
+    expect(transactionTarget('', '/*START_REPORT D_SREPOVARI-REPORTTYPE=AQ;D_SREPOVARI-REPORT=ZQUERY G;')).toBeUndefined();
+    expect(transactionTarget('', '/*ZT_BASE P_WERKS=1000;P_VIEW=;')).toEqual({ type: 'TRAN', object: 'ZT_BASE' });
+    expect(transactionTarget('', '/NZT_NEXT')).toEqual({ type: 'TRAN', object: 'ZT_NEXT' });
+    expect(transactionTarget('', '@@MB51 ZVARIANT')).toEqual({ type: 'TRAN', object: 'MB51' });
+    expect(transactionTarget('', '')).toBeUndefined();
+  });
+
+  it('follows a transaction that calls a transaction, and drops what ends in standard code', () => {
+    const rows = transactionEntryPoints(
+      [{ tcode: 'ZA', program: 'ZR_A' }, { tcode: 'ZB', program: '' }, { tcode: 'ZC', program: '' }, { tcode: 'ZLOOP', program: '' }, { tcode: 'ZV', program: '' }],
+      [{ tcode: 'ZB', param: '/*ZA P=1;' }, { tcode: 'ZC', param: '/NZB' }, { tcode: 'ZLOOP', param: '/NZLOOP' }, { tcode: 'ZV', param: '/*SM30 VIEWNAME=ZT;' }]
+    );
+    expect(rows.map(row => `${row.name}:${row.targetObj}`)).toEqual(['ZA:ZR_A', 'ZB:ZR_A', 'ZC:ZR_A']);
+  });
+
+  it('names the transactions and RFC modules a walk over callers ends at', async () => {
+    const store = new GraphStore(tempFile());
+    await fullSync(store, fakeSql(graphTables()), options);
+    const graph = new GraphExplorer(store, ['R', 'E']);
+    const [node] = graph.resolve(['ZCL_A=>GET_BUKRS']).matched;
+    const nodes = [node, ...graph.walk(node, 'callers', 3, 50).map(entry => entry.node)];
+    const found = graph.entryPoints(nodes);
+    expect(found.transactions.map(hit => `${hit.name}:${hit.runs}<-${hit.reachedAt}`)).toEqual([
+      'ZEXEC:ZCL_B=>EXECUTE<-ZCL_B=>EXECUTE', 'ZFGT:SAPLZFG<-Z_FM_READ', 'ZREP:ZR_REP<-ZR_REP_F01', 'ZREP_P:ZR_REP<-ZR_REP_F01'
+    ]);
+    expect(found.rfc).toEqual([{ name: 'Z_FM_READ', runs: 'ZFG=>Z_FM_READ', reachedAt: 'Z_FM_READ' }]);
+    // Another method of the class is not started by ZEXEC.
+    expect(graph.entryPoints(graph.resolve(['ZCL_B=>ZIF_C~DO']).matched).transactions).toEqual([]);
+    store.close();
+  });
+
+  it('reads the transactions again on every delta, and the RFC flags once into an older file', async () => {
+    const tables = graphTables();
+    const store = new GraphStore(tempFile());
+    await fullSync(store, fakeSql(tables), options);
+    const writer = store.writer();
+    writer.begin();
+    writer.clearEntryPoints('rfc');
+    writer.deleteMeta('entryPointsAt');
+    writer.commit();
+    writer.close();
+    expect(store.isRfc('Z_FM_READ')).toBe(false);
+
+    tables.tstc.push({ TCODE: 'ZNEW', PGMNA: 'ZR_REP' });
+    tables.tstc = tables.tstc.filter(row => row.TCODE !== 'ZFGT');
+    await deltaSync(store, fakeSql(tables), options);
+    expect(store.isRfc('Z_FM_READ')).toBe(true);
+    expect(store.entryPointsTo('PROG', 'ZR_REP').map(row => row.name)).toEqual(['ZNEW', 'ZREP', 'ZREP_P']);
+    expect(store.entryPointsTo('PROG', 'SAPLZFG')).toEqual([]);
+    store.close();
   });
 });
