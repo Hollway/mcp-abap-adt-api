@@ -13,7 +13,7 @@ const LIVE = 'Pmddeej6l7x7QLC66nN7-duIPF-toRHxgAAAUFaiyLM%3d';
 
 describe('sessionLink', () => {
   it('gives back the LINK half of a real cookie', () => {
-    expect(sessionLink(client(['SAP_SESSIONID_EUD_102', LIVE])))
+    expect(sessionLink(client(['SAP_SESSIONID_DEV_100', LIVE])))
       .toBe('DB883C5FADA111F18000005056A2C8B3');
   });
 
@@ -23,7 +23,7 @@ describe('sessionLink', () => {
    * first sixteen bytes may appear in the answer.
    */
   it('says nothing about the half that is the secret', () => {
-    const link = sessionLink(client(['SAP_SESSIONID_EUD_102', LIVE]));
+    const link = sessionLink(client(['SAP_SESSIONID_DEV_100', LIVE]));
     expect(link).not.toContain('3E675D79');
     expect(link).toHaveLength(32);
   });
@@ -34,19 +34,19 @@ describe('sessionLink', () => {
    * link that matches nothing.
    */
   it('puts a padded value back together', () => {
-    const split = ['SAP_SESSIONID_EUD_102', ...LIVE.split('=')];
+    const split = ['SAP_SESSIONID_DEV_100', ...LIVE.split('=')];
     expect(sessionLink(client(split))).toBe('DB883C5FADA111F18000005056A2C8B3');
   });
 
   it('has nothing to say about a client that never logged in', () => {
     expect(sessionLink(client(''))).toBeUndefined();
-    expect(sessionLink(client(['SAP_SESSIONID_EUD_102']))).toBeUndefined();
+    expect(sessionLink(client(['SAP_SESSIONID_DEV_100']))).toBeUndefined();
     expect(sessionLink(undefined)).toBeUndefined();
   });
 
   /** A value too short to hold a link is not one, however it decodes. */
   it('refuses a value that is not long enough to contain a link', () => {
-    expect(sessionLink(client(['SAP_SESSIONID_EUD_102', 'YWJj']))).toBeUndefined();
+    expect(sessionLink(client(['SAP_SESSIONID_DEV_100', 'YWJj']))).toBeUndefined();
   });
 
   /**
