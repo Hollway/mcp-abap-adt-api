@@ -19,7 +19,7 @@ import {
   ownerOfInclude, sourcePartOf, parseGtName, kindOfGt, kindOfCross, crossTarget,
   isCustomerName, sqlLiteral, IncludeOwner, OwnerType
 } from './names';
-import type { GraphStore, GraphWriter, EdgeRow, IncludeRow, ObjectRow, MemberRow, TextRow } from './store';
+import type { GraphStore, GraphWriter, EdgeRow, IncludeRow, ObjectRow, MemberRow, TextRow, RedefinitionRow, RelationRow } from './store';
 
 /** Where the rows come from: a SELECT and the number of rows to return. */
 export interface RowSource {
@@ -54,6 +54,8 @@ export interface SyncResult {
   counts: Record<string, number>;
   /** Objects a delta reloaded. */
   objectsReloaded?: string[];
+  /** Rows of the class hierarchy a delta read whole, for a file that had none yet. */
+  hierarchyLoaded?: number;
   /** Set when a delta found too much and loaded everything instead. */
   escalated?: string;
   /** Newest REPOSRC change the graph has seen, YYYYMMDDHHMMSS. */
@@ -346,6 +348,8 @@ const objectRow = (row: Record<string, unknown>): ObjectRow => ({
 const COMPONENT = 'component';
 
 interface Collected {
+  redefinitions: RedefinitionRow[];
+  relations: RelationRow[];
   objects: ObjectRow[];
   members: MemberRow[];
   includes: IncludeRow[];
@@ -354,7 +358,34 @@ interface Collected {
   programIncludes: { master: string; include: string }[];
 }
 
-const emptyCollected = (): Collected => ({ objects: [], members: [], includes: [], edges: [], texts: [], programIncludes: [] });
+const emptyCollected = (): Collected => ({ redefinitions: [], relations: [], objects: [], members: [], includes: [], edges: [], texts: [], programIncludes: [] });
+
+/**
+ * The class hierarchy, for the callers the index files under another class:
+ * SEOREDEF (which class redefines which inherited method, and of which class)
+ * and SEOMETAREL (inherits from, implements). Active versions only. Some
+ * twelve thousand rows on a large ERP system - a few seconds.
+ */
+const REDEFINITIONS = "SELECT clsname, refclsname, mtdname FROM seoredef";
+const RELATIONS = "SELECT clsname, refclsname, reltype FROM seometarel";
+const ACTIVE = " AND version = '1'";
+
+const redefinitionRows = (rows: Record<string, unknown>[]): RedefinitionRow[] => rows
+  .map(row => ({ class: field(row, 'CLSNAME').toUpperCase(), member: field(row, 'MTDNAME').toUpperCase(), ancestor: field(row, 'REFCLSNAME').toUpperCase() }))
+  .filter(row => row.class && row.member && row.ancestor);
+
+const relationRows = (rows: Record<string, unknown>[]): RelationRow[] => rows
+  .map(row => ({ class: field(row, 'CLSNAME').toUpperCase(), ref: field(row, 'REFCLSNAME').toUpperCase(), reltype: String(Number(field(row, 'RELTYPE'))) }))
+  .filter(row => row.class && row.ref && row.reltype !== 'NaN');
+
+/** The whole hierarchy of the customer classes, page by page. */
+async function* hierarchyPages(load: Load, prefixes: string[]): AsyncGenerator<{ redefinitions: RedefinitionRow[]; relations: RelationRow[] }> {
+  for (const prefix of prefixes) {
+    const where = `clsname LIKE ${sqlLiteral(`${prefix}%`)}${ACTIVE}`;
+    for await (const page of load.pages(REDEFINITIONS, where, 'clsname')) yield { redefinitions: redefinitionRows(page), relations: [] };
+    for await (const page of load.pages(RELATIONS, where, 'clsname')) yield { redefinitions: [], relations: relationRows(page) };
+  }
+}
 
 /** Methods and function modules, into the resolver and as member rows. */
 function addMethodRows(load: Load, rows: Record<string, unknown>[], objectTypes: Map<string, string>, members: MemberRow[]): void {
@@ -430,6 +461,8 @@ const newestOf = (rows: IncludeRow[], start?: string): string | undefined =>
   rows.reduce<string | undefined>((newest, row) => (row.stamp && (!newest || row.stamp > newest) ? row.stamp : newest), start);
 
 async function writeCollected(writer: GraphWriter, collected: Collected): Promise<void> {
+  await sliced(collected.redefinitions, slice => writer.insertRedefinitions(slice));
+  await sliced(collected.relations, slice => writer.insertRelations(slice));
   await sliced(collected.objects, slice => writer.insertObjects(slice));
   await sliced(collected.members, slice => writer.insertMembers(slice));
   await sliced(collected.includes, slice => writer.insertIncludes(slice));
@@ -572,9 +605,16 @@ export async function fullSync(store: GraphStore, source: RowSource, options: Sy
       }
     }
 
+    load.enter('hierarchy');
+    for await (const page of hierarchyPages(load, prefixes)) {
+      await sliced(page.redefinitions, slice => writer.insertRedefinitions(slice));
+      await sliced(page.relations, slice => writer.insertRelations(slice));
+    }
+
     load.enter('search index');
     writer.rebuildSearch();
     const now = stampNow(options.now?.() || new Date());
+    writer.setMeta('hierarchyAt', now);
     writer.setMeta('fullSyncAt', now);
     writer.setMeta('lastSyncAt', now);
     if (newest) writer.setMeta('newestChange', newest);
@@ -631,6 +671,16 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
 
   const owners = [...changed.values()];
   const collected = emptyCollected();
+  // A file loaded before the hierarchy was part of the graph gets all of it
+  // once, without the full load a schema change would cost.
+  const hasHierarchy = !!store.meta('hierarchyAt');
+  if (!hasHierarchy) {
+    load.enter('hierarchy');
+    for await (const page of hierarchyPages(load, prefixes)) {
+      collected.redefinitions.push(...page.redefinitions);
+      collected.relations.push(...page.relations);
+    }
+  }
   const objectTypes = new Map<string, string>();
   const groupOf = new Map<string, string>();
 
@@ -652,6 +702,11 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
     load.enter('methods');
     if (classes.length > 0) {
       addMethodRows(load, await load.all(batchedSql('SELECT classname, methodindx, methodname FROM tmdir WHERE ', nameTerms('classname', classes))), objectTypes, collected.members);
+    }
+    load.enter('hierarchy');
+    if (classes.length > 0 && hasHierarchy) {
+      collected.redefinitions.push(...redefinitionRows(await load.all(batchedSql(`${REDEFINITIONS} WHERE `, nameTerms('clsname', classes), ACTIVE))));
+      collected.relations.push(...relationRows(await load.all(batchedSql(`${RELATIONS} WHERE `, nameTerms('clsname', classes), ACTIVE))));
     }
     load.enter('functions');
     if (groups.length > 0) {
@@ -708,17 +763,21 @@ export async function deltaSync(store: GraphStore, source: RowSource, options: S
   const writer = store.writer();
   try {
     writer.begin();
+    if (!hasHierarchy) writer.clearHierarchy();
     for (const owner of owners) writer.deleteOwner(owner.objectType, owner.object);
     writer.deleteObjectRows(owners.map(owner => owner.object));
     await writeCollected(writer, collected);
     if (owners.length > 0) writer.rebuildSearch(owners.map(owner => owner.object));
     const newest = newestOf(collected.includes, newestKnown);
-    writer.setMeta('lastSyncAt', stampNow(options.now?.() || new Date()));
+    const now = stampNow(options.now?.() || new Date());
+    writer.setMeta('lastSyncAt', now);
+    if (!hasHierarchy) writer.setMeta('hierarchyAt', now);
     if (newest) writer.setMeta('newestChange', newest);
     writer.commit();
     load.enter('done');
     return {
       mode: 'delta',
+      ...(hasHierarchy ? {} : { hierarchyLoaded: collected.redefinitions.length + collected.relations.length }),
       durationMs: Date.now() - started,
       rowsRead: load.rowsRead,
       queries: load.queries,

@@ -23,8 +23,9 @@ const MAX_FORM_INCLUDES = 60;
 const AUTO_REFRESH_WAIT_SECONDS = 20;
 /** Nodes a walk of several levels may visit before it stops. */
 const WALK_BUDGET = 300;
-const THROUGH_NOTE = 'Callers with "through" never name this method itself: they call it under another name the index keeps apart. '
-  + 'Through an interface - a call on a reference typed as the interface, which runs this implementation only when the object is of this class at run time, another implementation otherwise. '
+const THROUGH_NOTE = 'Callers with "through" never name this method itself: they call it under another name, which the where-used index keeps apart. '
+  + 'Through an interface or a superclass - a call on a reference of that type, which runs this method only when the object is of this class at run time, another implementation otherwise. '
+  + 'Through a subclass - a call on a reference typed as a subclass that inherits this method without redefining it, which runs this very method. '
   + 'Through a class - a call of this interface method on a reference typed as an implementing class.';
 
 /**
@@ -48,7 +49,7 @@ export class SapGraphHandlers extends BaseHandler {
     return [
       {
         name: 'sapGraphSync',
-        description: 'Load or refresh the local graph of the customer code (Z*/Y*) of this system, built from the where-used index SAP keeps itself (WBCROSSGT, CROSS) plus TADIR, TMDIR, TFDIR, D010INC and the short texts - the graph sapGraphExplore answers from. mode full reads everything (some 0.9 million references on a large ERP system, a few minutes); delta reloads only the objects with an include changed since the last load (REPOSRC), whole; status only reports. The load runs in the background and the answer comes back after wait seconds with its progress - call again with mode status to see it finish. One load at a time per system, across every chat: a second one is told who is loading. Reads SAP only; writes a file under SAP_GRAPH_DIR (default ~/.abap-graph). Objects deleted in SAP leave the graph only with the next full load.',
+        description: 'Load or refresh the local graph of the customer code (Z*/Y*) of this system, built from the where-used index SAP keeps itself (WBCROSSGT, CROSS) plus TADIR, TMDIR, TFDIR, D010INC, the class hierarchy (SEOREDEF, SEOMETAREL) and the short texts - the graph sapGraphExplore answers from. mode full reads everything (some 0.9 million references on a large ERP system, a few minutes); delta reloads only the objects with an include changed since the last load (REPOSRC), whole; status only reports. The load runs in the background and the answer comes back after wait seconds with its progress - call again with mode status to see it finish. One load at a time per system, across every chat: a second one is told who is loading. Reads SAP only; writes a file under SAP_GRAPH_DIR (default ~/.abap-graph). Objects deleted in SAP leave the graph only with the next full load.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -66,7 +67,7 @@ export class SapGraphHandlers extends BaseHandler {
       },
       {
         name: 'sapGraphExplore',
-        description: 'Ask the local SAP code graph (load it with sapGraphSync first) - the cheap first step of understanding code: who calls a method, function module, class, report or uses a table type; what it calls in turn, several levels deep; which objects and methods are described in given words (searching names and short texts, Russian or English - how to find logic that already exists before writing it again); and which code uses several things at once (usesAll - existing code built on the same pieces). Answers with the graph and the code of only the places it points at: the asked method or function module itself and the blocks of the first callers that make the reference, not whole sources. Grouped per calling method / function module / program include. Built from the where-used index of SAP, so it sees active code only, not dynamic calls (CALL METHOD (name), CALL FUNCTION lv_fm), and tells who calls a report\'s own FORM only by reading the report\'s includes (asked as REPORT=>FORM: the index keeps PERFORM ... IN PROGRAM only). It tells what a place does with a database table only when asked with tableAccess (who writes, who reads it). A graph older than SAP_GRAPH_MAX_AGE_MIN minutes (default 60) is brought up to date first.',
+        description: 'Ask the local SAP code graph (load it with sapGraphSync first) - the cheap first step of understanding code: who calls a method, function module, class, report or uses a table type; what it calls in turn, several levels deep; which objects and methods are described in given words (searching names and short texts, Russian or English - how to find logic that already exists before writing it again); and which code uses several things at once (usesAll - existing code built on the same pieces). Answers with the graph and the code of only the places it points at: the asked method or function module itself and the blocks of the first callers that make the reference, not whole sources. Grouped per calling method / function module / program include. The index files a call by the type of the reference, so the callers of a method include those that call it as an interface method (ZIF_X=>M for ZCL_Y=>ZIF_X~M), on a superclass it redefines, or on a subclass that inherits it - each such caller marked through. A class or interface asked as a whole comes with its superclass, interfaces, subclasses and implementations. Built from the where-used index of SAP, so it sees active code only, not dynamic calls (CALL METHOD (name), CALL FUNCTION lv_fm), and tells who calls a report\'s own FORM only by reading the report\'s includes (asked as REPORT=>FORM: the index keeps PERFORM ... IN PROGRAM only). It tells what a place does with a database table only when asked with tableAccess (who writes, who reads it). A graph older than SAP_GRAPH_MAX_AGE_MIN minutes (default 60) is brought up to date first.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -347,6 +348,17 @@ export class SapGraphHandlers extends BaseHandler {
         continue;
       }
       const result: Record<string, unknown> = { of: node.label };
+      const hierarchy = explorer.hierarchy(node);
+      if (hierarchy) {
+        const shown = dropEmpty({
+          superclass: hierarchy.superclass,
+          interfaces: hierarchy.interfaces,
+          subclasses: cut(hierarchy.subclasses, `subclasses of ${node.label}`),
+          implementedBy: cut(hierarchy.implementedBy, `implementations of ${node.label}`),
+          includedIn: hierarchy.includedIn
+        });
+        if (Object.keys(shown).length > 0) result.hierarchy = shown;
+      }
       if (direction !== 'callees') {
         if (depth === 1) {
           const callers = explorer.callers(node, options);

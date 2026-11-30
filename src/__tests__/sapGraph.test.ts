@@ -223,8 +223,32 @@ describe('a delta load', () => {
     expect(store.edgesTo('ZCL_A', 'GET_BUKRS').map(edge => edge.srcObj).sort()).toEqual(['ZCL_A', 'ZR_REP_F01']);
     expect(store.edgesTo('ZCL_A', 'HELPER').map(edge => edge.srcMember).sort()).toEqual(['EXECUTE', 'RUN']);
     expect(store.textOf('ZCL_B', null, ['R'])).toBe('Обработка заказов');
+    expect(store.redefinedFrom('ZCL_B', 'HELPER')).toBe('ZCL_A');
+    expect(store.relationsOf('ZCL_B')).toHaveLength(2);
     expect(store.meta('newestChange')).toBe('20261002120000');
     for (const statement of sql.statements) expect(statement.length).toBeLessThanOrEqual(255);
+    store.close();
+  });
+
+  it('reads the class hierarchy whole once into a file loaded before it was part of the graph', async () => {
+    const store = new GraphStore(tempFile());
+    await fullSync(store, fakeSql(graphTables()), options);
+    // Inactive versions are left out.
+    expect(store.redefinedFrom('ZCL_B', 'OLD_ONE')).toBeUndefined();
+    const writer = store.writer();
+    writer.begin();
+    writer.clearHierarchy();
+    writer.deleteMeta('hierarchyAt');
+    writer.commit();
+    writer.close();
+    expect(store.redefinedFrom('ZCL_B', 'HELPER')).toBeUndefined();
+
+    const result = await deltaSync(store, fakeSql(graphTables()), options);
+    expect(result).toMatchObject({ mode: 'delta', objectsReloaded: [], hierarchyLoaded: 3 });
+    expect(store.redefinedFrom('ZCL_B', 'HELPER')).toBe('ZCL_A');
+    expect(store.meta('hierarchyAt')).toBeDefined();
+    const again = await deltaSync(store, fakeSql(graphTables()), options);
+    expect(again.hierarchyLoaded).toBeUndefined();
     store.close();
   });
 
@@ -331,6 +355,25 @@ describe('questions', () => {
     const walk = graph.walk(impl, 'callers', 2, 50);
     expect(walk.map(entry => `${entry.depth}:${entry.node.label}:${entry.through?.join() || ''}`).sort())
       .toEqual(['1:ZCL_A=>RUN:interface ZIF_C', '1:Z_FM_READ:', '2:ZR_REP:']);
+    store.close();
+  });
+
+  it('gives a redefinition the calls on its superclass, and a method the calls on subclasses that inherit it', async () => {
+    const { store, explorer: graph } = await explorer();
+    const [redefined, inherited, base] = graph.resolve(['ZCL_B=>HELPER', 'ZCL_A=>RUN', 'ZCL_A=>HELPER']).matched;
+    const way = (callers: ReturnType<typeof graph.callers>) =>
+      callers.map(caller => `${caller.label}:${onlyThrough(caller)?.join() || 'direct'}`).sort();
+    // ZCL_A=>RUN calls helper( ) on ZCL_A - a ZCL_B at run time runs ZCL_B's.
+    expect(way(graph.callers(redefined))).toEqual(['ZCL_A=>RUN:superclass ZCL_A']);
+    // Z_FM_READ calls RUN on a ZCL_B reference; ZCL_B has no RUN of its own.
+    expect(way(graph.callers(inherited))).toEqual(['Z_FM_READ:subclass ZCL_B']);
+    // ZCL_B redefines HELPER, so calls on ZCL_B are not calls of ZCL_A's.
+    expect(graph.relatedTargets(base)).toEqual([]);
+    expect(graph.hierarchy(graph.resolve(['ZCL_B']).matched[0])).toEqual({
+      superclass: 'ZCL_A', interfaces: ['ZIF_C'], subclasses: [], implementedBy: [], includedIn: []
+    });
+    expect(graph.hierarchy(graph.resolve(['ZCL_A']).matched[0])?.subclasses).toEqual(['ZCL_B']);
+    expect(graph.hierarchy(graph.resolve(['ZIF_C']).matched[0])?.implementedBy).toEqual(['ZCL_B']);
     store.close();
   });
 

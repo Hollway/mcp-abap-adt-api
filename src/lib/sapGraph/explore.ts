@@ -8,6 +8,7 @@
  * for the few places an answer points at.
  */
 import { ftsQuery, isCustomerName, searchTerms } from './names';
+import { INHERITS, IMPLEMENTS, INCLUDES } from './store';
 import type { GraphStore, EdgeRow } from './store';
 
 export type NodeKind =
@@ -43,6 +44,9 @@ const OBJECT_KINDS: Record<string, NodeKind> = {
 const KIND_WEIGHT: Partial<Record<NodeKind, number>> = {
   class: 3, interface: 3, method: 3, function: 3, program: 2, include: 2, form: 2, functionGroup: 2, table: 1, type: 1, component: 0, other: 0
 };
+/** Steps up the superclass chain, and subclasses visited down it, before giving up - a guard, not a limit met in practice. */
+const MAX_HIERARCHY_STEPS = 20;
+const MAX_SUBCLASSES = 2000;
 const OBJECT_PREFERENCE = ['CLAS', 'INTF', 'PROG', 'FUGR', 'TABL', 'DDLS', 'VIEW', 'TTYP', 'DTEL', 'TRAN', 'MSAG'];
 
 export class GraphExplorer {
@@ -149,26 +153,96 @@ export class GraphExplorer {
 
   /**
    * The other names the index records a call that can reach this member
-   * under. SAP writes a call by the static type of the reference: through an
-   * interface reference ZIF_Y\ME:M, through a reference of the implementing
-   * class ZCL_X\IN:ZIF_Y\ME:M. So ZCL_X=>ZIF_Y~M is also reached by the calls
-   * of ZIF_Y=>M - at run time, whenever the object is a ZCL_X - and ZIF_Y=>M
-   * is also called by the calls of ZCL_X=>ZIF_Y~M of every implementing class.
+   * under. SAP files a call by the static type of the reference:
+   *
+   * - through an interface reference as ZIF_Y\ME:M, through a reference of the
+   *   implementing class as ZCL_X\IN:ZIF_Y\ME:M. So ZCL_X=>ZIF_Y~M is also
+   *   reached by the calls of ZIF_Y=>M (when the object is a ZCL_X at run
+   *   time), and ZIF_Y=>M also by the calls of every implementation;
+   * - through a reference typed as a superclass under the superclass. So a
+   *   redefinition is also reached by the calls of the classes above it, up to
+   *   the one whose method it redefines (SEOREDEF);
+   * - through a reference typed as a subclass that inherits the method without
+   *   redefining it under the subclass. Those calls run this very method.
    */
   relatedTargets(node: GraphNode): RelatedTarget[] {
     if (!node.member || node.kind === 'function' || node.kind === 'form' || node.member.includes('=>')) return [];
+    const member = node.member;
     const targets: RelatedTarget[] = [];
-    const tilde = node.member.indexOf('~');
+    const seen = new Set<string>([`${node.object}|${member}`]);
+    const add = (object: string, name: string, through: string) => {
+      const key = `${object}|${name}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({ object, member: name, through });
+    };
+
+    if (node.objectType === 'INTF') {
+      const implemented = `${node.object}~${member}`;
+      for (const cls of this.store.objectsWithMember(implemented)) {
+        if (cls === node.object) continue;
+        add(cls, implemented, `class ${cls}`);
+        this.inheritedBy(cls, implemented, add);
+      }
+      return targets;
+    }
+
+    const tilde = member.indexOf('~');
     if (tilde > 0) {
-      const iface = node.member.slice(0, tilde);
-      targets.push({ object: iface, member: node.member.slice(tilde + 1), through: `interface ${iface}` });
-    } else if (node.objectType === 'INTF') {
-      const member = `${node.object}~${node.member}`;
-      for (const cls of this.store.objectsWithMember(member)) {
-        if (cls !== node.object) targets.push({ object: cls, member, through: `class ${cls}` });
+      const iface = member.slice(0, tilde);
+      add(iface, member.slice(tilde + 1), `interface ${iface}`);
+    }
+    const redefined = this.store.redefinedFrom(node.object, member);
+    if (redefined) {
+      let current = node.object;
+      for (let step = 0; step < MAX_HIERARCHY_STEPS; step++) {
+        const parent = this.superclassOf(current);
+        if (!parent) {
+          // The chain leaves the customer classes before reaching the class whose method this is.
+          if (current !== redefined) add(redefined, member, `superclass ${redefined}`);
+          break;
+        }
+        add(parent, member, `superclass ${parent}`);
+        if (parent === redefined) break;
+        current = parent;
       }
     }
+    this.inheritedBy(node.object, member, add);
     return targets;
+  }
+
+  /** The subclasses, at any depth, that inherit a method without redefining it. */
+  private inheritedBy(cls: string, member: string, add: (object: string, member: string, through: string) => void): void {
+    const queue = [cls];
+    const visited = new Set(queue);
+    while (queue.length > 0 && visited.size < MAX_SUBCLASSES) {
+      for (const sub of this.store.relatedTo(queue.shift()!, INHERITS)) {
+        if (visited.has(sub)) continue;
+        visited.add(sub);
+        // A subclass with its own version, and everything under it, runs that one.
+        if (this.store.redefinedFrom(sub, member)) continue;
+        add(sub, member, `subclass ${sub}`);
+        queue.push(sub);
+      }
+    }
+  }
+
+  private superclassOf(cls: string): string | undefined {
+    return this.store.relationsOf(cls).find(row => row.reltype === INHERITS)?.ref;
+  }
+
+  /** Where a class or interface stands: what it inherits and implements, who inherits or implements it. */
+  hierarchy(node: GraphNode): Hierarchy | undefined {
+    if (node.member || (node.objectType !== 'CLAS' && node.objectType !== 'INTF')) return undefined;
+    const own = this.store.relationsOf(node.object);
+    const refs = (reltype: string) => own.filter(row => row.reltype === reltype).map(row => row.ref).sort();
+    return {
+      superclass: refs(INHERITS)[0],
+      interfaces: node.objectType === 'INTF' ? refs(INCLUDES) : refs(IMPLEMENTS),
+      subclasses: this.store.relatedTo(node.object, INHERITS),
+      implementedBy: node.objectType === 'INTF' ? this.store.relatedTo(node.object, IMPLEMENTS) : [],
+      includedIn: node.objectType === 'INTF' ? this.store.relatedTo(node.object, INCLUDES) : []
+    };
   }
 
   /** The edges that point at a node, and those that reach it under another name. A function module is recorded under its own name. */
@@ -419,17 +493,28 @@ export interface CallerEntry extends GraphNode {
   references: number;
   /** References made under the asked name itself. */
   direct: number;
-  /** The other names it was reached under (interface ZIF_Y, class ZCL_X) - see relatedTargets. */
+  /** The other names it was reached under (interface ZIF_Y, class ZCL_X, superclass ZCL_A, subclass ZCL_C) - see relatedTargets. */
   through: string[];
   /** For a program include: the programs it is part of. */
   programs?: string[];
+}
+
+/** Direct relations of a class or interface (SEOMETAREL). */
+export interface Hierarchy {
+  superclass?: string;
+  /** Implemented by a class; included by an interface. */
+  interfaces: string[];
+  subclasses: string[];
+  implementedBy: string[];
+  /** The interfaces that include this one. */
+  includedIn: string[];
 }
 
 /** Another name the index may record a call of a member under. */
 export interface RelatedTarget {
   object: string;
   member: string;
-  /** How the answer names the way: interface ZIF_Y, class ZCL_X. */
+  /** How the answer names the way: interface ZIF_Y, class ZCL_X, superclass ZCL_A, subclass ZCL_C. */
   through: string;
 }
 

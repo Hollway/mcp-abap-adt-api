@@ -31,6 +31,27 @@ through their class.
 - The walk over several levels, `usesAll` and the weight of a search hit
   (`usedBy`) count the same callers; on a walk an entry reached only that way
   carries `through` too.
+- **A redefinition gets the calls made on its superclass.** The same rule holds
+  for inheritance: a call on a reference typed as the superclass is filed
+  under the superclass. Of 3,000 Z redefinitions checked against SEOREDEF,
+  2,458 had no caller under their own name while the redefined method had
+  some (`ZCL_APP_SMS_GATE=>SEND`: none; `ZCL_APP_SMS=>SEND`: six).
+  `ZCL_SUB=>M` now adds the calls of every class up the chain to the one whose
+  method it redefines, marked `through: ["superclass ZCL_SUPER"]`.
+- **A method gets the calls made on subclasses that inherit it.** The other way
+  round, a call of an inherited method on a subclass reference is filed under
+  the subclass - 6,287 references to 686 methods a class does not define
+  itself (`ZCL_APP_API_HTTP=>GET_PARTNER`, 89 of them, is the method of
+  `ZCL_APP_API_BASE`). Those are added, marked `subclass`, down every branch
+  that does not redefine the method.
+- **The class hierarchy is part of the graph**: SEOREDEF (who redefines what,
+  of which class) and SEOMETAREL (inherits from, implements), active versions,
+  some twelve thousand rows - a phase `hierarchy` of the full load, and of a
+  delta for the classes it reloads. A graph loaded before this version gets the
+  whole hierarchy with its next delta, once, instead of a full load
+  (`hierarchyLoaded` in the result). A class or interface asked as a whole
+  answers with its `hierarchy`: superclass, interfaces, subclasses,
+  implementations.
 
 ## [1.19.0] — who calls a FORM of a report
 

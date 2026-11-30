@@ -120,6 +120,9 @@ describe('sapGraphSync and sapGraphExplore', () => {
     expect(result.throughNote).toMatch(/at run time/);
     const deep: any = await handlers.exploreCore({ names: ['ZCL_B=>ZIF_C~DO'], depth: 2, withSource: false });
     expect(deep.results[0].callers.find((entry: any) => entry.name === 'ZCL_A=>RUN')).toMatchObject({ depth: 1, through: ['interface ZIF_C'] });
+    const cls: any = await handlers.exploreCore({ names: ['ZCL_B', 'ZCL_A'], withSource: false });
+    expect(cls.results[0].hierarchy).toEqual({ superclass: 'ZCL_A', interfaces: ['ZIF_C'] });
+    expect(cls.results[1].hierarchy).toEqual({ subclasses: ['ZCL_B'] });
   });
 
   it('brings an old graph up to date before answering', async () => {

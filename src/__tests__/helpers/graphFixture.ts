@@ -70,6 +70,8 @@ export function graphTables(): Tables {
       { OTYPE: 'ME', NAME: 'ZIF_C\\ME:DO', INCLUDE: classInclude('ZCL_A', 'CM002') },
       // The same interface method called on a reference typed as the implementing class.
       { OTYPE: 'ME', NAME: 'ZCL_B\\IN:ZIF_C\\ME:DO', INCLUDE: 'LZFGU01' },
+      // RUN of ZCL_A called on a reference typed as its subclass ZCL_B, which inherits it.
+      { OTYPE: 'ME', NAME: 'ZCL_B\\ME:RUN', INCLUDE: 'LZFGU01' },
       { OTYPE: 'TY', NAME: 'MARA', INCLUDE: classInclude('ZCL_A', 'CM001') },
       { OTYPE: 'TY', NAME: '\\PR:ZR_REP\\TY:LTY_ROW', INCLUDE: 'ZR_REP' },
       // Standard code is not loaded.
@@ -82,6 +84,15 @@ export function graphTables(): Tables {
       { TYPE: 'U', NAME: 'READ_DATA', PROG: '', INCLUDE: 'ZR_REP' },
       { TYPE: 'R', NAME: 'ZR_OTHER', PROG: '', INCLUDE: 'ZR_REP_F01' },
       { TYPE: 'N', NAME: 'ZMSG                001', PROG: '', INCLUDE: classInclude('ZCL_A', 'CM001') }
+    ],
+    // ZCL_B inherits from ZCL_A, redefines its HELPER and implements ZIF_C.
+    seoredef: [
+      { CLSNAME: 'ZCL_B', REFCLSNAME: 'ZCL_A', MTDNAME: 'HELPER', VERSION: '1' },
+      { CLSNAME: 'ZCL_B', REFCLSNAME: 'ZCL_A', MTDNAME: 'OLD_ONE', VERSION: '0' }
+    ],
+    seometarel: [
+      { CLSNAME: 'ZCL_B', REFCLSNAME: 'ZCL_A', RELTYPE: '2', VERSION: '1' },
+      { CLSNAME: 'ZCL_B', REFCLSNAME: 'ZIF_C', RELTYPE: '1', VERSION: '1' }
     ],
     seoclasstx: [
       { CLSNAME: 'ZCL_A', LANGU: 'R', DESCRIPT: 'Утилиты завода' },

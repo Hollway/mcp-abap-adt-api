@@ -63,12 +63,17 @@ CREATE TABLE IF NOT EXISTS table_sites(
   include TEXT NOT NULL, tab TEXT NOT NULL, access TEXT NOT NULL, line INTEGER NOT NULL, statement TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS table_sites_tab ON table_sites(tab);
 CREATE INDEX IF NOT EXISTS table_sites_include ON table_sites(include);
+CREATE TABLE IF NOT EXISTS redefinitions(class TEXT NOT NULL, member TEXT NOT NULL, ancestor TEXT NOT NULL, PRIMARY KEY(class, member));
+CREATE TABLE IF NOT EXISTS relations(class TEXT NOT NULL, ref TEXT NOT NULL, reltype TEXT NOT NULL, PRIMARY KEY(class, ref, reltype));
+CREATE INDEX IF NOT EXISTS relations_ref ON relations(ref, reltype);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
   object UNINDEXED, object_type UNINDEXED, member UNINDEXED, words,
   tokenize = 'unicode61 remove_diacritics 2');
 `;
 
-const TABLES = ['edges', 'includes', 'program_includes', 'objects', 'members', 'texts', 'search'];
+const TABLES = ['edges', 'includes', 'program_includes', 'objects', 'members', 'texts', 'search', 'redefinitions', 'relations'];
+/** The class hierarchy, apart from the rest: a delta reads all of it once when an older file has none. */
+export const HIERARCHY_TABLES = ['redefinitions', 'relations'];
 
 export interface EdgeRow {
   srcObj: string;
@@ -126,6 +131,25 @@ export interface TableSiteRow {
   /** Line in the scanned source. */
   line: number;
   statement: string;
+}
+
+/** SEOREDEF: a class redefines a method it inherits, of the class that has it. */
+export interface RedefinitionRow {
+  class: string;
+  member: string;
+  /** REFCLSNAME: the class whose method is redefined. */
+  ancestor: string;
+}
+
+/** SEOMETAREL RELTYPE: 2 the class inherits from ref, 1 it implements interface ref, 0 an interface includes ref. */
+export const INHERITS = '2';
+export const IMPLEMENTS = '1';
+export const INCLUDES = '0';
+
+export interface RelationRow {
+  class: string;
+  ref: string;
+  reltype: string;
 }
 
 export interface SearchHit {
@@ -206,7 +230,7 @@ export class GraphStore {
   /** Rows per table - what a load produced, and whether there is a graph at all. */
   counts(): Record<string, number> {
     const counts: Record<string, number> = {};
-    for (const table of ['edges', 'includes', 'objects', 'members', 'texts']) {
+    for (const table of ['edges', 'includes', 'objects', 'members', 'texts', 'redefinitions', 'relations']) {
       counts[table] = Number((this.statement(`SELECT COUNT(*) AS n FROM ${table}`).get() as any).n);
     }
     return counts;
@@ -237,6 +261,23 @@ export class GraphStore {
    */
   objectsWithMember(member: string): string[] {
     return (this.statement('SELECT DISTINCT object FROM members WHERE member = ?').all(member) as any[]).map(row => row.object);
+  }
+
+  /** The class whose method a class redefines - SEOREDEF REFCLSNAME. */
+  redefinedFrom(cls: string, member: string): string | undefined {
+    const row: any = this.statement('SELECT ancestor FROM redefinitions WHERE class = ? AND member = ?').get(cls, member);
+    return row?.ancestor ?? undefined;
+  }
+
+  /** What a class inherits from and implements, or what an interface includes. */
+  relationsOf(cls: string): RelationRow[] {
+    return (this.statement('SELECT class, ref, reltype FROM relations WHERE class = ?').all(cls) as any[])
+      .map(row => ({ class: row.class, ref: row.ref, reltype: row.reltype }));
+  }
+
+  /** The classes that inherit from a class or implement an interface (reltype), directly. */
+  relatedTo(ref: string, reltype: string): string[] {
+    return (this.statement('SELECT class FROM relations WHERE ref = ? AND reltype = ? ORDER BY class').all(ref, reltype) as any[]).map(row => row.class);
   }
 
   membersOf(object: string): MemberRow[] {
@@ -438,6 +479,10 @@ export class GraphWriter {
     this.statement('DELETE FROM includes WHERE object_type = ? AND object = ?').run(objectType, object);
     this.statement('DELETE FROM members WHERE object_type = ? AND object = ?').run(objectType, object);
     if (objectType === 'PROG') this.statement('DELETE FROM program_includes WHERE master = ?').run(object);
+    if (objectType === 'CLAS' || objectType === 'INTF') {
+      this.statement('DELETE FROM redefinitions WHERE class = ?').run(object);
+      this.statement('DELETE FROM relations WHERE class = ?').run(object);
+    }
     this.statement('DELETE FROM search WHERE object = ?').run(object);
     this.statement('DELETE FROM texts WHERE object = ?').run(object);
   }
@@ -455,6 +500,20 @@ export class GraphWriter {
     for (const row of rows) {
       insert.run(row.srcObj, row.srcType, row.srcMember, row.srcPart, row.include, row.kind, row.dstObj, row.dstMember, row.origin);
     }
+  }
+
+  clearHierarchy(): void {
+    for (const table of HIERARCHY_TABLES) this.db.exec(`DELETE FROM ${table}`);
+  }
+
+  insertRedefinitions(rows: RedefinitionRow[]): void {
+    const insert = this.statement('INSERT OR REPLACE INTO redefinitions(class, member, ancestor) VALUES (?, ?, ?)');
+    for (const row of rows) insert.run(row.class, row.member, row.ancestor);
+  }
+
+  insertRelations(rows: RelationRow[]): void {
+    const insert = this.statement('INSERT OR IGNORE INTO relations(class, ref, reltype) VALUES (?, ?, ?)');
+    for (const row of rows) insert.run(row.class, row.ref, row.reltype);
   }
 
   insertIncludes(rows: IncludeRow[]): void {
@@ -509,6 +568,10 @@ export class GraphWriter {
       for (const row of this.statement('SELECT DISTINCT name, type FROM objects WHERE name = ?').all(object) as any[]) index(row.name, row.type, null);
       for (const row of this.statement('SELECT object, object_type, member FROM members WHERE object = ?').all(object) as any[]) index(row.object, row.object_type, row.member);
     }
+  }
+
+  deleteMeta(key: string): void {
+    this.statement('DELETE FROM meta WHERE key = ?').run(key);
   }
 
   setMeta(key: string, value: string): void {
