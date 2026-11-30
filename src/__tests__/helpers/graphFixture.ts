@@ -68,6 +68,8 @@ export function graphTables(): Tables {
       { OTYPE: 'DA', NAME: 'ZCL_A\\DA:GC_PLANT', INCLUDE: classInclude('ZCL_B', 'CM001') },
       { OTYPE: 'ME', NAME: 'ZIF_C\\ME:DO', INCLUDE: classInclude('ZCL_B', 'CU') },
       { OTYPE: 'ME', NAME: 'ZIF_C\\ME:DO', INCLUDE: classInclude('ZCL_A', 'CM002') },
+      // The same interface method called on a reference typed as the implementing class.
+      { OTYPE: 'ME', NAME: 'ZCL_B\\IN:ZIF_C\\ME:DO', INCLUDE: 'LZFGU01' },
       { OTYPE: 'TY', NAME: 'MARA', INCLUDE: classInclude('ZCL_A', 'CM001') },
       { OTYPE: 'TY', NAME: '\\PR:ZR_REP\\TY:LTY_ROW', INCLUDE: 'ZR_REP' },
       // Standard code is not loaded.

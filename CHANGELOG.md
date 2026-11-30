@@ -8,6 +8,30 @@ the backend actually does — not what its documentation implies.
 The versions here are not published to a registry; the numbers track the work
 rather than a release.
 
+## [1.20.0] — callers that the index files under another name
+
+`sapGraphExplore` answered `ZCL_APP_BRIDGE=>ZIF_APP_OBJECT~EXISTS`
+with no callers while 207 places call `EXISTS`. The where-used index files a
+call by the static type of the reference: on an interface reference as
+`ZIF_Y\ME:M`, on a reference typed as the implementing class as
+`ZCL_X\IN:ZIF_Y\ME:M`. The graph kept the two apart, and nearly every call goes
+through the interface - of the 3,249 interface method implementations on the
+development system, 3,246 are called through the interface and only 384
+through their class.
+
+- **An implementation gets the callers of its interface method.** Asked about
+  `ZCL_X=>ZIF_Y~M`, the answer adds the calls of `ZIF_Y=>M`, each caller that
+  reached it only that way marked `through: ["interface ZIF_Y"]`, with a count
+  (`callersOnlyThrough`) and a note: such a call runs this implementation only
+  when the object is a `ZCL_X` at run time. On the example: 207 callers in
+  30 ms instead of none.
+- **An interface method gets the calls made through its classes.** Asked about
+  `ZIF_Y=>M`, the calls of `ZCL_X=>ZIF_Y~M` on every implementing class are
+  added, marked `through: ["class ZCL_X"]`.
+- The walk over several levels, `usesAll` and the weight of a search hit
+  (`usedBy`) count the same callers; on a walk an entry reached only that way
+  carries `through` too.
+
 ## [1.19.0] — who calls a FORM of a report
 
 Asked who calls `ZR_APP_INVOICE_LOAD=>CREATE_ITEMS`, `sapGraphExplore`

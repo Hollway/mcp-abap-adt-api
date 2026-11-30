@@ -6,7 +6,7 @@ import {
 } from '../lib/sapGraph/names';
 import { GraphStore } from '../lib/sapGraph/store';
 import { fullSync, deltaSync, batchedSql, ownerStatements, changeStamp } from '../lib/sapGraph/sync';
-import { GraphExplorer } from '../lib/sapGraph/explore';
+import { GraphExplorer, onlyThrough } from '../lib/sapGraph/explore';
 import { methodBlock, blocksNaming, sourceUrlOf, linesNaming, performLines, formLines } from '../lib/sapGraph/source';
 import { includesOfReport } from '../lib/sapGraph/formCalls';
 import { graphFileFor, foreignLoad, startLoad, waitFor, closeGraphs, graphStore } from '../lib/sapGraph';
@@ -313,6 +313,24 @@ describe('questions', () => {
       '1:Z_FM_READ<-ZCL_B=>EXECUTE',
       '2:ZR_REP<-Z_FM_READ'
     ]);
+    store.close();
+  });
+
+  it('joins the callers of an interface method and of its implementation, saying the way', async () => {
+    const { store, explorer: graph } = await explorer();
+    const [impl, iface] = graph.resolve(['ZCL_B=>ZIF_C~DO', 'ZIF_C~DO']).matched;
+    const way = (callers: ReturnType<typeof graph.callers>) =>
+      callers.map(caller => `${caller.label}:${onlyThrough(caller)?.join() || 'direct'}`).sort();
+    // ZCL_A=>RUN calls DO on a ZIF_C reference; Z_FM_READ on a ZCL_B reference.
+    expect(way(graph.callers(impl))).toEqual(['ZCL_A=>RUN:interface ZIF_C', 'Z_FM_READ:direct']);
+    expect(way(graph.callers(iface))).toEqual(['ZCL_A=>RUN:direct', 'Z_FM_READ:class ZCL_B']);
+    // Declarations stay out: ZCL_B's INTERFACES zif_c names DO in its definition.
+    expect(graph.callers(impl, { includeDeclarations: true }).map(caller => caller.label)).toContain('ZCL_B');
+    expect(graph.usedBy(impl)).toBe(3);
+    expect(graph.usedBy(iface)).toBe(3);
+    const walk = graph.walk(impl, 'callers', 2, 50);
+    expect(walk.map(entry => `${entry.depth}:${entry.node.label}:${entry.through?.join() || ''}`).sort())
+      .toEqual(['1:ZCL_A=>RUN:interface ZIF_C', '1:Z_FM_READ:', '2:ZR_REP:']);
     store.close();
   });
 

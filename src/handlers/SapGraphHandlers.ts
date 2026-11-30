@@ -9,7 +9,7 @@ import type { RowSource, SyncResult } from '../lib/sapGraph/sync';
 import {
   graphFileFor, graphStore, graphPrefixes, graphMaxAgeMinutes, startLoad, loadJob, foreignLoad, waitFor, LoadJob, LoadInfo
 } from '../lib/sapGraph';
-import { GraphExplorer, GraphNode, CallerEntry, WalkEntry } from '../lib/sapGraph/explore';
+import { GraphExplorer, GraphNode, CallerEntry, WalkEntry, onlyThrough } from '../lib/sapGraph/explore';
 import { sourceUrlOf, methodBlock, blocksNaming, CodeBlock } from '../lib/sapGraph/source';
 import { tableAccess } from '../lib/sapGraph/tableAccess';
 import { formCalls } from '../lib/sapGraph/formCalls';
@@ -23,6 +23,9 @@ const MAX_FORM_INCLUDES = 60;
 const AUTO_REFRESH_WAIT_SECONDS = 20;
 /** Nodes a walk of several levels may visit before it stops. */
 const WALK_BUDGET = 300;
+const THROUGH_NOTE = 'Callers with "through" never name this method itself: they call it under another name the index keeps apart. '
+  + 'Through an interface - a call on a reference typed as the interface, which runs this implementation only when the object is of this class at run time, another implementation otherwise. '
+  + 'Through a class - a call of this interface method on a reference typed as an implementing class.';
 
 /**
  * A graph of the customer code of one system, kept on disk between calls.
@@ -349,12 +352,18 @@ export class SapGraphHandlers extends BaseHandler {
           const callers = explorer.callers(node, options);
           result.callerCount = callers.length;
           result.callers = cut(callers, `callers of ${node.label}`).map(compactCaller);
+          const through = callers.filter(caller => onlyThrough(caller)).length;
+          if (through > 0) {
+            result.callersOnlyThrough = through;
+            result.throughNote = THROUGH_NOTE;
+          }
           for (const caller of callers.slice(0, maxSources)) sourceJobs.push({ node: caller, target: targetName(node), role: `caller of ${node.label}` });
         } else {
           const walked = levels(explorer.walk(node, 'callers', depth, WALK_BUDGET, options), maxResults);
           result.callersByDepth = walked.byDepth;
           if (walked.budgetReached) result.callersBudgetReached = WALK_BUDGET;
           result.callers = walked.shown;
+          if (walked.shown.some(entry => entry.through)) result.throughNote = THROUGH_NOTE;
         }
       }
       if (direction !== 'callers') {
@@ -568,7 +577,7 @@ function levels(walk: WalkEntry[], maxResults: number): { byDepth: Record<number
   const depths = Object.keys(byDepth).map(Number);
   const share = Math.max(1, Math.floor(maxResults / Math.max(1, depths.length)));
   const shown = depths.flatMap(depth => walk.filter(entry => entry.depth === depth).slice(0, share))
-    .map(entry => ({ depth: entry.depth, via: entry.via, ...compactNode(entry.node) }));
+    .map(entry => dropEmpty({ depth: entry.depth, via: entry.via, ...compactNode(entry.node), through: entry.through }));
   return { byDepth, shown, budgetReached: walk.length >= WALK_BUDGET };
 }
 
@@ -606,5 +615,6 @@ const compactCaller = (entry: CallerEntry): Record<string, unknown> => dropEmpty
   programs: entry.programs,
   kinds: entry.kinds.length === 1 && entry.kinds[0] === 'method' ? undefined : entry.kinds,
   uses: entry.uses,
-  references: entry.references > 1 ? entry.references : undefined
+  references: entry.references > 1 ? entry.references : undefined,
+  through: onlyThrough(entry)
 });

@@ -230,6 +230,15 @@ export class GraphStore {
     return (rows as any[]).map(row => ({ object: row.object, objectType: row.object_type, member: row.member, kind: row.kind }));
   }
 
+  /**
+   * The objects that have a member of this exact name - for ZIF_X~METH, the
+   * classes implementing that interface method. No row limit: an interface
+   * of a framework can have hundreds of implementations.
+   */
+  objectsWithMember(member: string): string[] {
+    return (this.statement('SELECT DISTINCT object FROM members WHERE member = ?').all(member) as any[]).map(row => row.object);
+  }
+
   membersOf(object: string): MemberRow[] {
     return (this.statement('SELECT object, object_type, member, kind FROM members WHERE object = ?').all(object) as any[])
       .map(row => ({ object: row.object, objectType: row.object_type, member: row.member, kind: row.kind }));

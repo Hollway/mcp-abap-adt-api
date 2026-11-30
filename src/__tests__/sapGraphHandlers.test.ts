@@ -108,6 +108,20 @@ describe('sapGraphSync and sapGraphExplore', () => {
     ]);
   });
 
+  it('counts the callers of an interface method implementation, marking those that call through the interface', async () => {
+    const handlers = new SapGraphHandlers(client().adt);
+    await handlers.syncCore({ wait: 30 });
+    const answer: any = await handlers.exploreCore({ names: ['ZCL_B=>ZIF_C~DO'], withSource: false });
+    const result = answer.results[0];
+    expect(result.callerCount).toBe(2);
+    expect(result.callersOnlyThrough).toBe(1);
+    expect(result.callers.find((caller: any) => caller.name === 'ZCL_A=>RUN').through).toEqual(['interface ZIF_C']);
+    expect(result.callers.find((caller: any) => caller.name === 'Z_FM_READ').through).toBeUndefined();
+    expect(result.throughNote).toMatch(/at run time/);
+    const deep: any = await handlers.exploreCore({ names: ['ZCL_B=>ZIF_C~DO'], depth: 2, withSource: false });
+    expect(deep.results[0].callers.find((entry: any) => entry.name === 'ZCL_A=>RUN')).toMatchObject({ depth: 1, through: ['interface ZIF_C'] });
+  });
+
   it('brings an old graph up to date before answering', async () => {
     const tables = graphTables();
     const { adt, sql } = client(tables);

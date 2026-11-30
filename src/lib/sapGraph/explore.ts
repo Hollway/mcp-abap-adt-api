@@ -147,11 +147,48 @@ export class GraphExplorer {
     return result;
   }
 
-  /** The edges that point at a node. A function module is recorded under its own name. */
-  private edgesInto(node: GraphNode): EdgeRow[] {
+  /**
+   * The other names the index records a call that can reach this member
+   * under. SAP writes a call by the static type of the reference: through an
+   * interface reference ZIF_Y\ME:M, through a reference of the implementing
+   * class ZCL_X\IN:ZIF_Y\ME:M. So ZCL_X=>ZIF_Y~M is also reached by the calls
+   * of ZIF_Y=>M - at run time, whenever the object is a ZCL_X - and ZIF_Y=>M
+   * is also called by the calls of ZCL_X=>ZIF_Y~M of every implementing class.
+   */
+  relatedTargets(node: GraphNode): RelatedTarget[] {
+    if (!node.member || node.kind === 'function' || node.kind === 'form' || node.member.includes('=>')) return [];
+    const targets: RelatedTarget[] = [];
+    const tilde = node.member.indexOf('~');
+    if (tilde > 0) {
+      const iface = node.member.slice(0, tilde);
+      targets.push({ object: iface, member: node.member.slice(tilde + 1), through: `interface ${iface}` });
+    } else if (node.objectType === 'INTF') {
+      const member = `${node.object}~${node.member}`;
+      for (const cls of this.store.objectsWithMember(member)) {
+        if (cls !== node.object) targets.push({ object: cls, member, through: `class ${cls}` });
+      }
+    }
+    return targets;
+  }
+
+  /** The edges that point at a node, and those that reach it under another name. A function module is recorded under its own name. */
+  private edgesInto(node: GraphNode): IncomingEdge[] {
     if (node.kind === 'function') return this.store.edgesTo(node.functionName!);
-    if (node.member) return this.store.edgesTo(node.object, node.member);
-    return this.store.edgesTo(node.object);
+    if (!node.member) return this.store.edgesTo(node.object);
+    const edges: IncomingEdge[] = this.store.edgesTo(node.object, node.member);
+    for (const target of this.relatedTargets(node)) {
+      for (const edge of this.store.edgesTo(target.object, target.member)) edges.push({ ...edge, through: target.through });
+    }
+    return edges;
+  }
+
+  /** How many references reach a node, under its own name and the related ones - the weight of a search hit. */
+  usedBy(node: GraphNode): number {
+    if (node.kind === 'function') return this.store.usageCount(node.functionName!);
+    return this.relatedTargets(node).reduce(
+      (count, target) => count + this.store.usageCount(target.object, target.member),
+      this.store.usageCount(node.object, node.member)
+    );
   }
 
   /** The edges a node makes. A program speaks through its includes too. */
@@ -186,12 +223,16 @@ export class GraphExplorer {
           include: edge.include,
           kinds: [],
           uses: [],
-          references: 0
+          references: 0,
+          direct: 0,
+          through: []
         };
         if (caller.kind === 'include') entry.programs = this.store.mastersOf(edge.srcObj).slice(0, 5);
         byCaller.set(key, entry);
       }
       entry.references += 1;
+      if (!edge.through) entry.direct += 1;
+      else if (!entry.through.includes(edge.through)) entry.through.push(edge.through);
       if (!entry.kinds.includes(edge.kind)) entry.kinds.push(edge.kind);
       if (!node.member && edge.dstMember && !entry.uses.includes(edge.dstMember)) entry.uses.push(edge.dstMember);
     }
@@ -273,7 +314,8 @@ export class GraphExplorer {
           const key = nodeKey(reached);
           if (seen.has(key)) continue;
           seen.add(key);
-          out.push({ depth: d, via: node.label, node: reached });
+          const through = 'through' in reached ? onlyThrough(reached as CallerEntry) : undefined;
+          out.push({ depth: d, via: node.label, node: reached, ...(through ? { through } : {}) });
           next.push(reached);
           if (out.length >= maxNodes) break;
         }
@@ -323,9 +365,7 @@ export class GraphExplorer {
         if (seen.has(key)) continue;
         seen.add(key);
         const node = this.nodeOf(hit.objectType, hit.object, hit.member);
-        const usedBy = node.kind === 'function'
-          ? this.store.usageCount(node.functionName!)
-          : this.store.usageCount(hit.object, hit.member);
+        const usedBy = this.usedBy(node);
         const words = hit.words.split(' ');
         const matched = stems.filter(stem => words.some(word => word.startsWith(stem))).length;
         scored.push({ entry: { ...node, usedBy }, matched, weight: KIND_WEIGHT[node.kind] ?? 1, rank: hit.rank });
@@ -377,9 +417,30 @@ export interface CallerEntry extends GraphNode {
   /** Members of the target object used, when the question was about the whole object. */
   uses: string[];
   references: number;
+  /** References made under the asked name itself. */
+  direct: number;
+  /** The other names it was reached under (interface ZIF_Y, class ZCL_X) - see relatedTargets. */
+  through: string[];
   /** For a program include: the programs it is part of. */
   programs?: string[];
 }
+
+/** Another name the index may record a call of a member under. */
+export interface RelatedTarget {
+  object: string;
+  member: string;
+  /** How the answer names the way: interface ZIF_Y, class ZCL_X. */
+  through: string;
+}
+
+/** An edge pointing at a node, with the other name it was found under when not the node's own. */
+export interface IncomingEdge extends EdgeRow {
+  through?: string;
+}
+
+/** The ways a caller reached a node when it never named the node itself - a call that may go elsewhere at run time. */
+export const onlyThrough = (entry: CallerEntry): string[] | undefined =>
+  entry.direct === 0 && entry.through.length > 0 ? entry.through : undefined;
 
 export interface CalleeEntry {
   label: string;
@@ -397,6 +458,8 @@ export interface WalkEntry {
   depth: number;
   via: string;
   node: GraphNode;
+  /** Reached only under another name of the node it was reached through. */
+  through?: string[];
 }
 
 export interface SearchEntry extends GraphNode {
